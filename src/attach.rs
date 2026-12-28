@@ -770,6 +770,195 @@ fn write_global_format_locked(format: u32, bytes: &[u8]) -> Result<(), Attachmen
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeControl {
+    Edit,
+    Document,
+    Button,
+    Text,
+    ListItem,
+    Hyperlink,
+    Group,
+    Pane,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeElement {
+    pub control: ProbeControl,
+    pub name: String,
+    pub automation_id: String,
+    /// `Some` only when the control exposes a readable value; `None` means
+    /// the value could not be read and the probe must fail closed.
+    pub value: Option<String>,
+    pub focused: bool,
+    pub offscreen: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeObservation {
+    pub readable: bool,
+    pub elements: Vec<ProbeElement>,
+}
+
+/// Evaluates a captured accessibility tree without touching Windows APIs.
+///
+/// The only accept states are an empty, focused, enabled Edit control with
+/// no attachment-like content, and (after pasting) the same empty input with
+/// exactly our own WAV visibly attached and no other attachment signals.
+/// Anything ambiguous or unreadable fails closed.
+pub fn evaluate_probe(
+    observation: &ProbeObservation,
+    expected_wav: Option<&Path>,
+) -> TargetInspection {
+    if !observation.readable {
+        return TargetInspection::Unknown;
+    }
+
+    let mut focused = observation
+        .elements
+        .iter()
+        .filter(|element| element.focused);
+    let Some(input) = focused.next() else {
+        return TargetInspection::Unknown;
+    };
+    if focused.next().is_some() {
+        return TargetInspection::Unknown;
+    }
+    if input.control != ProbeControl::Edit || !input.enabled || input.offscreen {
+        return TargetInspection::Unknown;
+    }
+    match input.value.as_deref() {
+        Some("") => {}
+        Some(_) => return TargetInspection::HasExistingContent,
+        None => return TargetInspection::Unknown,
+    }
+
+    let expected = match expected_wav {
+        Some(path) => match path.file_name().and_then(|name| name.to_str()) {
+            Some(name) if !name.is_empty() => Some(name.to_lowercase()),
+            _ => return TargetInspection::Unknown,
+        },
+        None => None,
+    };
+
+    let mut expected_mentions = 0usize;
+    let mut other_file_like = 0usize;
+    let mut generic_remove = 0usize;
+    for element in &observation.elements {
+        if std::ptr::eq(element, input) {
+            continue;
+        }
+        let texts = [element.name.as_str(), element.automation_id.as_str()];
+        let mentions_expected = expected.as_ref().is_some_and(|filename| {
+            texts
+                .iter()
+                .any(|text| text.to_lowercase().contains(filename))
+        });
+        if mentions_expected {
+            expected_mentions += 1;
+            continue;
+        }
+        if texts.iter().any(|text| looks_like_file_name(text)) {
+            other_file_like += 1;
+        }
+        if texts.iter().any(|text| is_generic_remove_label(text)) {
+            generic_remove += 1;
+        }
+    }
+
+    match expected {
+        None => {
+            if other_file_like > 0 || generic_remove > 0 {
+                TargetInspection::HasExistingContent
+            } else {
+                TargetInspection::ReadyEmpty
+            }
+        }
+        Some(_) => {
+            if other_file_like > 0 {
+                TargetInspection::HasExistingContent
+            } else if expected_mentions > 0 {
+                if generic_remove <= expected_mentions {
+                    TargetInspection::ReadyOurAttachment
+                } else {
+                    TargetInspection::HasExistingContent
+                }
+            } else if generic_remove > 0 {
+                TargetInspection::HasExistingContent
+            } else {
+                TargetInspection::ReadyEmpty
+            }
+        }
+    }
+}
+
+fn is_generic_remove_label(text: &str) -> bool {
+    matches!(
+        text.trim().to_lowercase().as_str(),
+        "remove attachment"
+            | "remove file"
+            | "delete attachment"
+            | "delete file"
+            | "添付ファイルを削除"
+            | "添付を削除"
+            | "ファイルを削除"
+    )
+}
+
+/// Detects attachment-like file names in accessible labels. Only known file
+/// extensions count so version strings such as `7.19.0.0` do not trip the
+/// probe, while attachments with localized names still fail closed.
+fn looks_like_file_name(text: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "wav", "mp3", "m4a", "ogg", "flac", "aac", "opus", "wma", "mp4", "mov", "webm", "mkv",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "svg", "pdf", "txt", "md", "rtf",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "zip", "gz", "tar", "7z",
+    ];
+    let lower = text.to_lowercase();
+    for extension in EXTENSIONS {
+        let needle = format!(".{extension}");
+        let mut offset = 0usize;
+        while let Some(relative) = lower[offset..].find(&needle) {
+            let start = offset + relative;
+            let end = start + needle.len();
+            let after_ok = lower[end..]
+                .chars()
+                .next()
+                .map_or(true, |ch| !ch.is_ascii_alphanumeric());
+            if after_ok {
+                let stem_start = lower[..start]
+                    .rfind(|ch: char| {
+                        ch.is_whitespace()
+                            || matches!(
+                                ch,
+                                '(' | '['
+                                    | '{'
+                                    | '「'
+                                    | '『'
+                                    | '"'
+                                    | '\''
+                                    | '<'
+                                    | '|'
+                                    | ','
+                                    | ';'
+                                    | ':'
+                            )
+                    })
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                let stem = &lower[stem_start..start];
+                if stem.chars().any(|ch| ch.is_alphabetic()) {
+                    return true;
+                }
+            }
+            offset = start + 1;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Default)]
 pub struct SystemTargetProbe;
 
@@ -823,7 +1012,7 @@ impl TargetProbe for SystemTargetProbe {
         })
     }
 
-    fn inspect(&self, target: &TargetId, _expected_wav: Option<&Path>) -> TargetInspection {
+    fn inspect(&self, target: &TargetId, expected_wav: Option<&Path>) -> TargetInspection {
         let Ok(current) = self.capture_current_only() else {
             return TargetInspection::WrongTarget;
         };
@@ -833,10 +1022,18 @@ impl TargetProbe for SystemTargetProbe {
         if !is_muse_process_name(&target.process_name) {
             return TargetInspection::WrongTarget;
         }
-        // Without a verified accessibility probe we cannot safely distinguish
-        // an empty input/attachment state from an existing draft. Fail closed
-        // so no WAV is pasted over the user's content (#14, #16).
-        TargetInspection::Unknown
+        let Some(observation) = capture_uia_observation(target) else {
+            return TargetInspection::Unknown;
+        };
+        // Re-check foreground ownership after the accessibility read so focus
+        // moving during the capture can never produce a ready result.
+        let Ok(after) = self.capture_current_only() else {
+            return TargetInspection::Unknown;
+        };
+        if after.window != target.window || after.process_id != target.process_id {
+            return TargetInspection::Unknown;
+        }
+        evaluate_probe(&observation, expected_wav)
     }
 
     fn is_muse_target(&self, target: &TargetId) -> bool {
@@ -918,7 +1115,137 @@ fn windows_process_name(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn is_muse_process_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Muse.exe") || name.eq_ignore_ascii_case("Muse")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "muse.exe" | "muse" | "muse.root.exe" | "muse.root"
+    )
+}
+
+#[cfg(target_os = "windows")]
+const MAX_PROBE_ELEMENTS: usize = 1024;
+
+#[cfg(target_os = "windows")]
+struct ComScope {
+    initialized: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn initialize_com() -> Option<ComScope> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if result == RPC_E_CHANGED_MODE {
+        return Some(ComScope { initialized: false });
+    }
+    if result.is_ok() {
+        return Some(ComScope { initialized: true });
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn bstr_to_string(value: windows::core::BSTR) -> String {
+    String::from_utf16_lossy(value.as_wide())
+}
+
+#[cfg(target_os = "windows")]
+fn map_probe_control(id: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> ProbeControl {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+        UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
+        UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    };
+    if id == UIA_EditControlTypeId {
+        ProbeControl::Edit
+    } else if id == UIA_DocumentControlTypeId {
+        ProbeControl::Document
+    } else if id == UIA_ButtonControlTypeId {
+        ProbeControl::Button
+    } else if id == UIA_TextControlTypeId {
+        ProbeControl::Text
+    } else if id == UIA_ListItemControlTypeId {
+        ProbeControl::ListItem
+    } else if id == UIA_HyperlinkControlTypeId {
+        ProbeControl::Hyperlink
+    } else if id == UIA_GroupControlTypeId {
+        ProbeControl::Group
+    } else if id == UIA_PaneControlTypeId {
+        ProbeControl::Pane
+    } else {
+        ProbeControl::Other
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_uia_observation(target: &TargetId) -> Option<ProbeObservation> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Subtree,
+        UIA_ValuePatternId,
+    };
+
+    let _com = initialize_com()?;
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let hwnd = HWND(target.window as isize);
+    let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
+    if unsafe { root.CurrentProcessId() }.ok()? != target.process_id as i32 {
+        return None;
+    }
+    let condition = unsafe { uia.CreateTrueCondition() }.ok()?;
+    let array = unsafe { root.FindAll(TreeScope_Subtree, &condition) }.ok()?;
+    let length = unsafe { array.Length() }.ok()?;
+    if length < 0 || length as usize > MAX_PROBE_ELEMENTS {
+        return None;
+    }
+
+    let mut elements = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        let element = unsafe { array.GetElement(index) }.ok()?;
+        let control_type = unsafe { element.CurrentControlType() }.ok()?;
+        let control = map_probe_control(control_type);
+        let name = bstr_to_string(unsafe { element.CurrentName() }.ok()?);
+        let automation_id = bstr_to_string(unsafe { element.CurrentAutomationId() }.ok()?);
+        let focused = unsafe { element.CurrentHasKeyboardFocus() }.ok()?.as_bool();
+        let offscreen = unsafe { element.CurrentIsOffscreen() }.ok()?.as_bool();
+        let enabled = unsafe { element.CurrentIsEnabled() }.ok()?.as_bool();
+        let value = if control == ProbeControl::Edit {
+            match unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            } {
+                Ok(pattern) => unsafe { pattern.CurrentValue() }.ok().map(bstr_to_string),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        elements.push(ProbeElement {
+            control,
+            name,
+            automation_id,
+            value,
+            focused,
+            offscreen,
+            enabled,
+        });
+    }
+    Some(ProbeObservation {
+        readable: true,
+        elements,
+    })
 }
 
 #[cfg(test)]
@@ -1230,6 +1557,23 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "windows")]
+    fn muse_process_names_include_the_packaged_app_executable() {
+        for name in [
+            "Muse.exe",
+            "Muse",
+            "Muse.Root.exe",
+            "Muse.Root",
+            "muse.root.exe",
+        ] {
+            assert!(super::is_muse_process_name(name), "{name}");
+        }
+        for name in ["Notepad.exe", "MuseHelper.exe", "msedgewebview2.exe"] {
+            assert!(!super::is_muse_process_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
     fn clipboard_filter_rejects_display_and_private_formats() {
         for format in [0x0080, 0x0081, 0x0082, 0x0083, 0x008e, 0x0200, 0x0300] {
             assert!(!super::is_preservable_global_format(format), "{format:#x}");
@@ -1256,5 +1600,203 @@ mod tests {
             CleanupDisposition::LeftInPlaceUnverified
         );
         assert!(!world.lock().unwrap().clipboard.entries.is_empty());
+    }
+
+    fn probe_element(control: ProbeControl, name: &str) -> ProbeElement {
+        ProbeElement {
+            control,
+            name: name.to_string(),
+            automation_id: String::new(),
+            value: None,
+            focused: false,
+            offscreen: false,
+            enabled: true,
+        }
+    }
+
+    fn empty_focused_input() -> ProbeElement {
+        ProbeElement {
+            control: ProbeControl::Edit,
+            name: "Message".to_string(),
+            automation_id: String::new(),
+            value: Some(String::new()),
+            focused: true,
+            offscreen: false,
+            enabled: true,
+        }
+    }
+
+    fn observation(elements: Vec<ProbeElement>) -> ProbeObservation {
+        ProbeObservation {
+            readable: true,
+            elements,
+        }
+    }
+
+    #[test]
+    fn probe_requires_one_focused_empty_readable_edit() {
+        assert_eq!(
+            evaluate_probe(&observation(vec![empty_focused_input()]), None),
+            TargetInspection::ReadyEmpty
+        );
+
+        let mut unfocused = empty_focused_input();
+        unfocused.focused = false;
+        assert_eq!(
+            evaluate_probe(&observation(vec![unfocused]), None),
+            TargetInspection::Unknown
+        );
+
+        let mut wrong_control = empty_focused_input();
+        wrong_control.control = ProbeControl::Button;
+        assert_eq!(
+            evaluate_probe(&observation(vec![wrong_control]), None),
+            TargetInspection::Unknown
+        );
+
+        let mut disabled = empty_focused_input();
+        disabled.enabled = false;
+        assert_eq!(
+            evaluate_probe(&observation(vec![disabled]), None),
+            TargetInspection::Unknown
+        );
+
+        let mut offscreen = empty_focused_input();
+        offscreen.offscreen = true;
+        assert_eq!(
+            evaluate_probe(&observation(vec![offscreen]), None),
+            TargetInspection::Unknown
+        );
+
+        let mut draft = empty_focused_input();
+        draft.value = Some("hello".to_string());
+        assert_eq!(
+            evaluate_probe(&observation(vec![draft]), None),
+            TargetInspection::HasExistingContent
+        );
+
+        let mut unreadable_value = empty_focused_input();
+        unreadable_value.value = None;
+        assert_eq!(
+            evaluate_probe(&observation(vec![unreadable_value]), None),
+            TargetInspection::Unknown
+        );
+
+        let mut second = empty_focused_input();
+        second.name = "Search".to_string();
+        assert_eq!(
+            evaluate_probe(&observation(vec![empty_focused_input(), second]), None),
+            TargetInspection::Unknown
+        );
+
+        let unreadable = ProbeObservation {
+            readable: false,
+            elements: vec![empty_focused_input()],
+        };
+        assert_eq!(evaluate_probe(&unreadable, None), TargetInspection::Unknown);
+    }
+
+    #[test]
+    fn probe_detects_existing_attachments_before_paste() {
+        for name in ["voice-message.wav", "Remove voice-message.wav"] {
+            let mut attachment = probe_element(ProbeControl::Text, name);
+            attachment.offscreen = true;
+            assert_eq!(
+                evaluate_probe(&observation(vec![empty_focused_input(), attachment]), None),
+                TargetInspection::HasExistingContent,
+                "{name}"
+            );
+        }
+        for label in ["Remove attachment", "添付ファイルを削除"] {
+            assert_eq!(
+                evaluate_probe(
+                    &observation(vec![
+                        empty_focused_input(),
+                        probe_element(ProbeControl::Button, label)
+                    ]),
+                    None
+                ),
+                TargetInspection::HasExistingContent,
+                "{label}"
+            );
+        }
+        // Ordinary UI labels and version numbers are not attachments.
+        let elements = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Button, "Send"),
+            probe_element(ProbeControl::Button, "Attach file"),
+            probe_element(ProbeControl::Text, "Muse 7.19.0.0"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(elements), None),
+            TargetInspection::ReadyEmpty
+        );
+    }
+
+    #[test]
+    fn probe_confirms_only_our_attachment_after_paste() {
+        let wav = Path::new("musepotter-42-1.wav");
+        let elements = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Text, "musepotter-42-1.wav"),
+            probe_element(ProbeControl::Button, "Remove musepotter-42-1.wav"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(elements), Some(wav)),
+            TargetInspection::ReadyOurAttachment
+        );
+
+        let case_insensitive = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Text, "MUSEPOTTER-42-1.WAV"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(case_insensitive), Some(wav)),
+            TargetInspection::ReadyOurAttachment
+        );
+
+        let with_other = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Text, "musepotter-42-1.wav"),
+            probe_element(ProbeControl::Text, "notes.pdf"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(with_other), Some(wav)),
+            TargetInspection::HasExistingContent
+        );
+
+        let with_two_generic_removes = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Text, "musepotter-42-1.wav"),
+            probe_element(ProbeControl::Button, "Remove attachment"),
+            probe_element(ProbeControl::Button, "Remove attachment"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(with_two_generic_removes), Some(wav)),
+            TargetInspection::HasExistingContent
+        );
+
+        let missing = vec![empty_focused_input()];
+        assert_eq!(
+            evaluate_probe(&observation(missing), Some(wav)),
+            TargetInspection::ReadyEmpty
+        );
+
+        let generic_only = vec![
+            empty_focused_input(),
+            probe_element(ProbeControl::Button, "Remove attachment"),
+        ];
+        assert_eq!(
+            evaluate_probe(&observation(generic_only), Some(wav)),
+            TargetInspection::HasExistingContent
+        );
+
+        assert_eq!(
+            evaluate_probe(
+                &observation(vec![empty_focused_input()]),
+                Some(Path::new("/"))
+            ),
+            TargetInspection::Unknown
+        );
     }
 }

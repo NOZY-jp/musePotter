@@ -78,11 +78,13 @@ two choices on first run, and zero setup required for the default slot.
 - **Tray / status.** The status card uses the 364-wide, 96-min-height surface
   rules with a 28-pt-style microphone mark, text and one primary action.
   Pausing releases the microphone, and settings or wake-word changes while
-  paused keep it closed until the user resumes. On Windows a tray icon shows
-  the same plain-language status; closing the window hides it to the tray
-  while keeping wake detection alive; the tray menu opens the window,
-  pauses/resumes, opens settings, or quits. Other platforms keep the same
-  status card and model without a native tray icon.
+  paused keep it closed until the user resumes. On Windows the tray icon is
+  drawn from the current status (plain microphone mark, two-line pause mark,
+  orange `!` attention badge, red `×` error badge with a dimmer base) and its
+  tooltip carries the plain-language status; closing the window hides it to
+  the tray while keeping wake detection alive; the tray menu opens the
+  window, pauses/resumes, opens settings, or quits. Other platforms keep the
+  same status card and model without a native tray icon.
 - **Failure guidance.** Permission denied, missing microphone, Muse launch
   failure/timeout, target/draft/clipboard conflicts, and uncertain send are
   distinct plain-language states; the uncertain-send state never retries.
@@ -115,3 +117,6 @@ The local WSL environment uses the same temporary pkg-config shim noted in
   tray icon/menu interaction with Explorer running.
 - Windows 100/150/200% and light/dark screenshots against the reference crops,
   plus sleep/resume and microphone release on pause (#17/#19/#20).
+
+Follow [`windows-real-machine-verification.md`](windows-real-machine-verification.md)
+for the complete beginner-friendly Windows checklist and result tables.

@@ -1802,6 +1802,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+ "windows 0.54.0",
  "windows-sys 0.59.0",
 ]
 

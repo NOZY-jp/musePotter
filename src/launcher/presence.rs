@@ -69,7 +69,10 @@ fn windows_muse_process_running() -> Option<bool> {
                     .position(|unit| *unit == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Muse.exe") || name.eq_ignore_ascii_case("Muse") {
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "muse.exe" | "muse" | "muse.root.exe" | "muse.root"
+                ) {
                     found = true;
                     break;
                 }
