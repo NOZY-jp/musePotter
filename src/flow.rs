@@ -580,7 +580,9 @@ fn attachment_error_status(error: AttachmentError) -> FlowStatus {
             FlowStatus::ClipboardUnsafe
         }
         AttachmentError::ClipboardConflict => FlowStatus::ClipboardConflict,
-        AttachmentError::ClipboardUnavailable => FlowStatus::ClipboardFailed,
+        AttachmentError::ClipboardUnavailable | AttachmentError::ClipboardRestoreFailed => {
+            FlowStatus::ClipboardFailed
+        }
         AttachmentError::PasteFailed => FlowStatus::PasteFailed,
         AttachmentError::AttachmentNotConfirmed | AttachmentError::AlreadyAttached => {
             FlowStatus::AttachmentNotConfirmed

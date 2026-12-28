@@ -65,17 +65,25 @@
 - **No audio content in logs.** Audio samples and utterance contents are
   never logged or persisted outside the temporary WAV lifecycle.
 
-## Review fixes from PR #26 included
+## Review fixes from PR #26 / #27 included
 
 - Capture worker now calls `push_interleaved`, downmixing stereo/multichannel
   device input to mono before detection, recording, and VAD; detector setup
-  uses `channels: 1`. Tests cover the capture helper and stereo pipeline.
+  uses `channels: 1`. Pops and queue capacity are rounded to whole interleaved
+  frames and the pipeline carries a partial frame across calls, so 3/5/6/7
+  channel devices never drop or shift samples. Tests cover 3/5/6/7-channel
+  arbitrary chunk boundaries and size alignment.
 - Shortcut parsing accepts modifier boundaries followed by digits
   (`ctrlAlt1`, `ctrlShift2`) with tests.
 - Wake-word setup read/detector/asset failures are shown in the UI in plain
   language instead of being silently ignored.
 - User-facing strings from the CLI/help/main paths moved into `src/text.rs`
   and included in the jargon and Japanese-text tests.
+- Temporary-file process liveness uses `kill(pid, 0)` on macOS/BSD and treats
+  `ERROR_ACCESS_DENIED` from `OpenProcess` on Windows as alive.
+- Clipboard snapshots explicitly reject `CF_DSP*`/owner-display/private/GDI
+  formats, and a failed snapshot restore after `write_file` failure is reported
+  as `ClipboardFailed` instead of being silently ignored.
 
 ## Verification (WSL Ubuntu 26.04 native ext4)
 

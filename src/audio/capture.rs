@@ -196,11 +196,13 @@ fn run_capture_thread(
     };
     let config: cpal::StreamConfig = supported.config();
 
-    let capacity = ((format.sample_rate as f64
-        * format.channels as f64
-        * settings.queue_seconds.max(0.5) as f64)
-        .ceil() as usize)
-        .max(256);
+    let channels = format.channels.max(1);
+    let raw_capacity =
+        ((format.sample_rate as f64 * channels as f64 * settings.queue_seconds.max(0.5) as f64)
+            .ceil() as usize)
+            .max(256);
+    let capacity = align_sample_count(raw_capacity, channels);
+    let pop_limit = align_sample_count(4096, channels);
     let queue = Arc::new(BoundedSampleQueue::new(capacity));
     let fault_slot: Arc<Mutex<Option<AudioFault>>> = Arc::new(Mutex::new(None));
 
@@ -268,7 +270,7 @@ fn run_capture_thread(
             return;
         }
 
-        match queue.pop(4096, Duration::from_millis(20)) {
+        match queue.pop(pop_limit, Duration::from_millis(20)) {
             PopResult::Samples(samples) => {
                 let overflow = queue.overflow_count();
                 if overflow > reported_overflow {
@@ -299,6 +301,14 @@ fn run_capture_thread(
             }
         }
     }
+}
+
+/// Rounds a preferred sample count to a whole number of interleaved frames.
+/// This keeps pops and queue capacity on channel boundaries for 3/5/6/7-channel
+/// devices, while the pipeline also carries any partial frame across calls.
+fn align_sample_count(preferred: usize, channels: u16) -> usize {
+    let channels = channels.max(1) as usize;
+    (preferred / channels).max(1) * channels
 }
 
 fn process_capture_samples<D: crate::wakeword::WakeDetector>(
@@ -422,6 +432,20 @@ mod tests {
             classify_backend_message("device busy"),
             AudioFault::Backend(_)
         ));
+    }
+
+    #[test]
+    fn capture_chunk_and_queue_sizes_stay_on_channel_boundaries() {
+        for channels in [1u16, 2, 3, 5, 6, 7] {
+            let pop_limit = align_sample_count(4096, channels);
+            assert_eq!(pop_limit % channels as usize, 0, "channels={channels}");
+            assert!(pop_limit <= 4096, "channels={channels}");
+            assert!(pop_limit > 4096 - channels as usize, "channels={channels}");
+            let capacity = align_sample_count(1000, channels);
+            assert_eq!(capacity % channels as usize, 0, "channels={channels}");
+            assert!(capacity <= 1000, "channels={channels}");
+            assert!(capacity > 1000 - channels as usize, "channels={channels}");
+        }
     }
 
     #[test]

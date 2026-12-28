@@ -13,6 +13,12 @@ use std::time::{Duration, SystemTime};
 
 pub const FILE_PREFIX: &str = "musepotter-";
 
+#[cfg(all(unix, not(target_os = "linux")))]
+extern "C" {
+    #[link_name = "kill"]
+    fn unix_kill(pid: i32, sig: i32) -> i32;
+}
+
 pub struct TempRecordingStore {
     base_dir: PathBuf,
 }
@@ -165,7 +171,7 @@ fn parse_pid(file_name: &str) -> Option<u32> {
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
@@ -176,11 +182,14 @@ fn pid_is_alive(pid: u32) -> bool {
         // dereferenced and a non-null handle is closed immediately.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                false
-            } else {
+            if !handle.is_null() {
                 CloseHandle(handle);
                 true
+            } else {
+                // Access denied can mean a live process with a different
+                // privilege level; treat it as alive so its WAV is not
+                // removed while it is still recording.
+                GetLastError() == ERROR_ACCESS_DENIED
             }
         }
     }
@@ -190,8 +199,17 @@ fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let _ = pid;
-        true
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // POSIX signal 0 checks for existence/permission without delivering
+        // a signal. EPERM (1) means the process exists; ESRCH means absent.
+        let result = unsafe { unix_kill(pid as i32, 0) };
+        if result == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(1)
+        }
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {

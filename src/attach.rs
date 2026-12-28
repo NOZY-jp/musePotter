@@ -23,6 +23,7 @@ pub enum AttachmentError {
     ClipboardUnsafeSnapshot,
     ClipboardConflict,
     ClipboardUnavailable,
+    ClipboardRestoreFailed,
     PasteFailed,
     AttachmentNotConfirmed,
 }
@@ -233,7 +234,16 @@ impl AttachmentController {
         };
         let token = match self.clipboard.write_file(path, &snapshot) {
             Ok(token) => token,
-            Err(error) => return Err(no_active_failure(error)),
+            Err(error) => {
+                if error == AttachmentError::ClipboardRestoreFailed {
+                    return Err(AttachmentFailure {
+                        error,
+                        clipboard: ClipboardDisposition::Failed,
+                        cleanup: CleanupDisposition::NotAttached,
+                    });
+                }
+                return Err(no_active_failure(error));
+            }
         };
         self.active = Some(ActiveAttachment {
             path: path.to_path_buf(),
@@ -615,7 +625,7 @@ impl ClipboardBackend for SystemClipboard {
             return Err(error);
         }
         let mut emptied = false;
-        let result = (|| -> Result<ClipboardToken, AttachmentError> {
+        let mut result = (|| -> Result<ClipboardToken, AttachmentError> {
             let current = unsafe { GetClipboardSequenceNumber() };
             if current != snapshot.sequence {
                 return Err(AttachmentError::ClipboardConflict);
@@ -642,8 +652,14 @@ impl ClipboardBackend for SystemClipboard {
             if emptied {
                 // We emptied the clipboard just before failing; restore the
                 // snapshot now while we still own the open clipboard.
+                let mut restored = true;
                 for entry in &snapshot.entries {
-                    let _ = write_global_format_locked(entry.format, &entry.bytes);
+                    if write_global_format_locked(entry.format, &entry.bytes).is_err() {
+                        restored = false;
+                    }
+                }
+                if !restored {
+                    result = Err(AttachmentError::ClipboardRestoreFailed);
                 }
             }
         }
@@ -709,9 +725,13 @@ fn open_clipboard() -> Result<(), AttachmentError> {
 
 #[cfg(target_os = "windows")]
 fn is_preservable_global_format(format: u32) -> bool {
-    // GDI/owner-display/private formats are handles, not HGLOBAL memory, so
-    // they cannot be duplicated byte-for-byte safely.
-    !matches!(format, 2 | 3 | 9 | 14 | 128) && !(0x0200..=0x03ff).contains(&format) && format != 0
+    // GDI/owner-display/display-render/private formats are handles or
+    // synthetic renderings, not HGLOBAL memory, so they cannot be duplicated
+    // byte-for-byte safely. CF_DSP* formats are 0x81, 0x82, 0x83, 0x8E.
+    !matches!(format, 2 | 3 | 9 | 14)
+        && !(0x0080..=0x008f).contains(&format)
+        && !(0x0200..=0x03ff).contains(&format)
+        && format != 0
 }
 
 #[cfg(target_os = "windows")]
@@ -1206,6 +1226,17 @@ mod tests {
         assert_eq!(state.state, MockTargetState::Empty);
         assert_eq!(state.keys.len(), 1); // paste only, no extra key for removal
         assert_eq!(state.clipboard.entries[0].bytes, b"old text");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn clipboard_filter_rejects_display_and_private_formats() {
+        for format in [0x0080, 0x0081, 0x0082, 0x0083, 0x008e, 0x0200, 0x0300] {
+            assert!(!super::is_preservable_global_format(format), "{format:#x}");
+        }
+        for format in [1, 8, 13, 15, 0xc000] {
+            assert!(super::is_preservable_global_format(format), "{format:#x}");
+        }
     }
 
     #[test]

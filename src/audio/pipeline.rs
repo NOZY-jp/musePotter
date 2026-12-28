@@ -51,6 +51,7 @@ pub struct WakeAudioPipeline<D: WakeDetector> {
     vad_config: VadConfig,
     frame_len: usize,
     frame_buffer: Vec<f32>,
+    interleaved_carry: Vec<f32>,
     vad: Option<VoiceActivityDetector>,
     recorder: Option<UtteranceRecorder>,
 }
@@ -64,6 +65,7 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
             vad_config,
             frame_len,
             frame_buffer: Vec::with_capacity(frame_len),
+            interleaved_carry: Vec::new(),
             vad: None,
             recorder: None,
         }
@@ -82,8 +84,27 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
     }
 
     pub fn push_interleaved(&mut self, interleaved: &[f32]) -> Vec<PipelineEvent> {
-        let mut mono = Vec::new();
-        downmix_to_mono(interleaved, self.format.channels, &mut mono);
+        let channels = self.format.channels as usize;
+        if channels <= 1 {
+            let mut mono = Vec::new();
+            downmix_to_mono(interleaved, self.format.channels, &mut mono);
+            return self.push_mono(&mono);
+        }
+        // Keep a trailing partial frame across calls so arbitrary pop sizes
+        // (for example 4096 with 3/5/6/7-channel devices) never drop samples
+        // or start the next call in the middle of a frame.
+        self.interleaved_carry.extend_from_slice(interleaved);
+        let complete = (self.interleaved_carry.len() / channels) * channels;
+        if complete == 0 {
+            return Vec::new();
+        }
+        let mut mono = Vec::with_capacity(complete / channels);
+        downmix_to_mono(
+            &self.interleaved_carry[..complete],
+            self.format.channels,
+            &mut mono,
+        );
+        self.interleaved_carry.drain(..complete);
         self.push_mono(&mono)
     }
 
@@ -195,6 +216,7 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
     pub fn resume_detection(&mut self) {
         self.detector.resume();
         self.frame_buffer.clear();
+        self.interleaved_carry.clear();
         self.recorder = None;
         self.vad = None;
     }
@@ -203,6 +225,7 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
         self.recorder = None;
         self.vad = None;
         self.frame_buffer.clear();
+        self.interleaved_carry.clear();
     }
 }
 
@@ -338,6 +361,53 @@ mod tests {
         assert_eq!(ready.1, 100);
         // 0.4/0.6 -> 0.5, 0.2/0.4 -> 0.3, 0.4/0.6 -> 0.5, all mono samples.
         assert_eq!(ready.0, vec![0.5, 0.3, 0.5]);
+    }
+
+    #[test]
+    fn multichannel_arbitrary_chunks_keep_frame_alignment() {
+        for channels in [3u16, 5, 6, 7] {
+            let mut pipeline =
+                WakeAudioPipeline::new(MockDetector::new(2), format(channels), fast_vad());
+            // Mono frame values: quiet/detector frames, wake frame, speech
+            // frames, and two trailing silent frames.
+            let frame_values = [0.1f32, 0.2, 0.2, 1.0, 0.4, 0.4, 0.4, 0.0, 0.0];
+            let mut interleaved = Vec::new();
+            for value in frame_values {
+                for _ in 0..channels {
+                    interleaved.push(value);
+                }
+            }
+            let chunk_sizes = [1usize, 2, 5, 7, 13];
+            let mut offset = 0usize;
+            let mut events = Vec::new();
+            let mut chunk_index = 0usize;
+            while offset < interleaved.len() {
+                let size = chunk_sizes[chunk_index % chunk_sizes.len()];
+                chunk_index += 1;
+                let end = (offset + size).min(interleaved.len());
+                events.extend(pipeline.push_interleaved(&interleaved[offset..end]));
+                offset = end;
+            }
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, PipelineEvent::Wake(_))),
+                "channels={channels} events={events:?}"
+            );
+            let ready = events
+                .iter()
+                .find_map(|event| match event {
+                    PipelineEvent::UtteranceReady { samples, .. } => Some(samples.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("channels={channels} events={events:?}"));
+            assert_eq!(ready.len(), 3, "channels={channels}");
+            assert!(
+                ready.iter().all(|sample| (*sample - 0.4).abs() < 1e-5),
+                "channels={channels} ready={ready:?}"
+            );
+            assert!(pipeline.interleaved_carry.is_empty());
+        }
     }
 
     #[test]
