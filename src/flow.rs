@@ -26,6 +26,7 @@ pub enum FlowStage {
     WaitingForWake,
     Recording,
     WaitingForMuse,
+    WaitingToSend,
     Delivering,
     ReadyToSend,
     WaitingAfterSend,
@@ -37,6 +38,7 @@ pub enum FlowStatus {
     Listening,
     WaitingForMuse,
     WaitingForUtterance,
+    WaitingToSend,
     OpeningQuickAccess,
     Attaching,
     ReadyToSend,
@@ -70,6 +72,7 @@ impl FlowStatus {
         FlowStatus::Listening,
         FlowStatus::WaitingForMuse,
         FlowStatus::WaitingForUtterance,
+        FlowStatus::WaitingToSend,
         FlowStatus::OpeningQuickAccess,
         FlowStatus::Attaching,
         FlowStatus::ReadyToSend,
@@ -101,6 +104,7 @@ impl FlowStatus {
 #[derive(Debug, Clone, Copy)]
 pub struct FlowConfig {
     pub auto_send: bool,
+    pub send_delay: Duration,
     pub post_send_retention: Duration,
 }
 
@@ -108,6 +112,7 @@ impl Default for FlowConfig {
     fn default() -> Self {
         Self {
             auto_send: false,
+            send_delay: Duration::ZERO,
             post_send_retention: Duration::from_secs(30),
         }
     }
@@ -133,6 +138,7 @@ pub struct VoiceFlow {
     utterance_ready: bool,
     muse_ready: bool,
     delivery_started: bool,
+    send_due: Option<Instant>,
     attachment_started: bool,
     enter_sent: bool,
     detection_resume_pending: bool,
@@ -165,6 +171,7 @@ impl VoiceFlow {
             utterance_ready: false,
             muse_ready: false,
             delivery_started: false,
+            send_due: None,
             attachment_started: false,
             enter_sent: false,
             detection_resume_pending: false,
@@ -214,6 +221,30 @@ impl VoiceFlow {
         std::mem::take(&mut self.detection_resume_pending)
     }
 
+    /// Remaining wait before an already-ready utterance is sent. The UI uses
+    /// this for the plain-language "あと○秒で送ります" countdown.
+    pub fn send_delay_remaining(&self) -> Option<Duration> {
+        if self.stage == FlowStage::WaitingToSend {
+            self.send_due
+                .map(|due| due.saturating_duration_since(Instant::now()))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_muse_ready(&self) -> bool {
+        self.muse_ready
+    }
+
+    pub fn set_auto_send(&mut self, auto_send: bool) {
+        self.config.auto_send = auto_send;
+        self.session.set_auto_send(auto_send);
+    }
+
+    pub fn set_send_delay(&mut self, send_delay: Duration) {
+        self.config.send_delay = send_delay;
+    }
+
     /// Accepts a wake event once and starts Muse readiness preparation while
     /// the audio thread already records the post-wake utterance.
     pub fn on_wake_detected(&mut self) -> bool {
@@ -227,6 +258,7 @@ impl VoiceFlow {
         self.utterance_ready = false;
         self.muse_ready = false;
         self.delivery_started = false;
+        self.send_due = None;
         self.attachment_started = false;
         self.enter_sent = false;
         self.attachment_may_remain = false;
@@ -324,6 +356,13 @@ impl VoiceFlow {
             self.handle_prep_update(update);
         }
         if self.session.state() == SessionState::Listening {
+            if self.stage == FlowStage::WaitingToSend
+                && self.send_due.map_or(true, |due| Instant::now() >= due)
+            {
+                self.send_due = None;
+                self.stage = FlowStage::Delivering;
+                self.status = FlowStatus::OpeningQuickAccess;
+            }
             match self.stage {
                 FlowStage::Delivering if !self.attachment_started => {
                     self.perform_attach();
@@ -408,6 +447,12 @@ impl VoiceFlow {
         self.delivery_started = true;
         if !self.config.auto_send {
             self.finish_aborted_before_attach(FlowStatus::AutoSendDisabled);
+            return;
+        }
+        if !self.config.send_delay.is_zero() {
+            self.send_due = Some(Instant::now() + self.config.send_delay);
+            self.stage = FlowStage::WaitingToSend;
+            self.status = FlowStatus::WaitingToSend;
             return;
         }
         self.stage = FlowStage::Delivering;
@@ -551,6 +596,7 @@ impl VoiceFlow {
         self.utterance_ready = false;
         self.muse_ready = false;
         self.delivery_started = false;
+        self.send_due = None;
         self.attachment_started = false;
         self.wav_path = None;
     }
@@ -921,6 +967,7 @@ mod tests {
             store,
             FlowConfig {
                 auto_send,
+                send_delay: Duration::ZERO,
                 post_send_retention: retention,
             },
         );
@@ -1224,6 +1271,36 @@ mod tests {
         assert_eq!(f.flow.session_state(), SessionState::Waiting);
         assert_eq!(stored_wavs(&f.store_dir), 0);
         assert!(display_keys(&f.keys).is_empty());
+    }
+
+    #[test]
+    fn send_delay_waits_before_attaching_and_can_be_cancelled() {
+        let mut f = fixture(true, Duration::ZERO, RUNNING);
+        f.flow.set_send_delay(Duration::from_millis(20));
+        assert!(f.flow.on_wake_detected());
+        f.flow.on_utterance_ready(&[0.2f32; 100], 1_000);
+        assert_eq!(f.flow.stage(), FlowStage::WaitingToSend);
+        assert_eq!(f.flow.status(), FlowStatus::WaitingToSend);
+        assert!(f.flow.send_delay_remaining().is_some());
+        f.flow.tick();
+        assert_eq!(f.flow.stage(), FlowStage::WaitingToSend);
+        assert!(display_keys(&f.keys).is_empty());
+        std::thread::sleep(Duration::from_millis(30));
+        f.flow.tick();
+        assert_eq!(f.flow.stage(), FlowStage::ReadyToSend);
+        assert_eq!(display_keys(&f.keys), vec!["Ctrl+Alt+Space", "Ctrl+V"]);
+        f.flow.tick();
+        assert_eq!(f.flow.status(), FlowStatus::Sent);
+
+        let mut cancelled = fixture(true, Duration::ZERO, RUNNING);
+        cancelled.flow.set_send_delay(Duration::from_secs(5));
+        assert!(cancelled.flow.on_wake_detected());
+        cancelled.flow.on_utterance_ready(&[0.2f32; 100], 1_000);
+        assert_eq!(cancelled.flow.status(), FlowStatus::WaitingToSend);
+        cancelled.flow.cancel();
+        assert_eq!(cancelled.flow.status(), FlowStatus::Cancelled);
+        assert_eq!(stored_wavs(&cancelled.store_dir), 0);
+        assert!(display_keys(&cancelled.keys).is_empty());
     }
 
     #[test]

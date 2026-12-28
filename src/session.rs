@@ -63,6 +63,10 @@ impl SessionController {
         self.auto_send_enabled
     }
 
+    pub fn set_auto_send(&mut self, auto_send_enabled: bool) {
+        self.auto_send_enabled = auto_send_enabled;
+    }
+
     pub fn on_wake_detected(&mut self) -> WakeOutcome {
         if self.state == SessionState::Waiting {
             self.state = SessionState::Listening;
