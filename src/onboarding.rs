@@ -104,6 +104,18 @@ impl WakeSetup {
         self.stage == WakeSetupStage::Recording && !self.session.is_full()
     }
 
+    /// A custom trial keeps its accepted takes available, so a missed trial
+    /// can return to recording without discarding them.
+    pub fn can_return_to_custom_recording(&self) -> bool {
+        matches!(
+            self.stage,
+            WakeSetupStage::Trial {
+                choice: SetupChoice::Custom,
+                ..
+            }
+        )
+    }
+
     /// Builds the personal detection data in memory and moves to the trial
     /// step. Nothing is written to the profile directory here.
     pub fn prepare_custom_trial(&mut self) -> Result<Vec<u8>, WakeWordProfileError> {
@@ -243,6 +255,31 @@ mod tests {
             RecordingOutcome::LimitReached
         );
         assert_eq!(setup.session.valid_count(), 8);
+    }
+
+    #[test]
+    fn missed_custom_trial_can_return_to_recording_and_keep_takes() {
+        let mut setup = WakeSetup::new(WakeSetupOrigin::Settings);
+        setup.start_recording();
+        for _ in 0..3 {
+            assert!(matches!(
+                setup.add_recording(&good(), RATE).unwrap(),
+                RecordingOutcome::Accepted { .. }
+            ));
+        }
+        setup.prepare_custom_trial().unwrap();
+        assert!(!setup.trial_detected());
+        assert!(setup.can_return_to_custom_recording());
+        assert!(
+            !setup.can_try_custom(),
+            "recording-only predicate labels trial"
+        );
+
+        setup.back_to_recording();
+        assert_eq!(setup.stage, WakeSetupStage::Recording);
+        assert_eq!(setup.session.valid_count(), 3);
+        assert!(setup.can_try_custom());
+        assert!(setup.prepare_custom_trial().is_ok());
     }
 
     #[test]

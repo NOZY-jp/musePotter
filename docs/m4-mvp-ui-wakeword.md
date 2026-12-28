@@ -42,8 +42,9 @@ two choices on first run, and zero setup required for the default slot.
   startup cleanup only handles the separate temporary utterance WAVs from #25.
 - **Re-record / cancel / delete.** Re-recording keeps the previous saved
   detection data until the new trial is committed; abandoning restores the
-  previous slot and audio immediately. Delete asks `「Hey Muse」に戻しますか？`
-  and removes only the app's custom file.
+  previous slot and audio immediately. A missed custom trial returns to
+  recording with the accepted takes still in memory. Delete asks
+  `「Hey Muse」に戻しますか？` and removes only the app's custom file.
 - **Save failure.** A failed profile or settings save restores the previous
   saved file/value and shows the error on the same row/screen.
 
@@ -66,17 +67,22 @@ two choices on first run, and zero setup required for the default slot.
   - A shortcut re-capture row appears only when Muse's shortcut was not found
     automatically; an explicit disable in Muse is respected and never
     overridden.
-- **Persistence and rollback.** Each change saves atomically; a failed save
-  restores the in-memory value and shows the error under that row. Microphone
-  and sensitivity changes restart the detector; auto-send and delay update the
-  live flow.
+- **Persistence and rollback.** Each change replaces the file atomically
+  (Windows `MoveFileExW` with replace/write-through, never delete-then-rename);
+  a failed save keeps the old file, restores the in-memory value, and shows
+  the error under that row. A failed custom wake-word commit restores the
+  previous backup. Microphone and sensitivity changes restart the detector;
+  auto-send and delay update the live flow. Starting a wake-word change or
+  trial aborts any active flow session (cleaning up its temporary audio and
+  attachment) before setup takes over.
 - **Tray / status.** The status card uses the 364-wide, 96-min-height surface
   rules with a 28-pt-style microphone mark, text and one primary action.
-  Pausing releases the microphone and clearing pause reopens it. On Windows a
-  tray icon shows the same plain-language status; closing the window hides it
-  to the tray while keeping wake detection alive; the tray menu opens the
-  window, pauses/resumes, opens settings, or quits. Other platforms keep the
-  same status card and model without a native tray icon.
+  Pausing releases the microphone, and settings or wake-word changes while
+  paused keep it closed until the user resumes. On Windows a tray icon shows
+  the same plain-language status; closing the window hides it to the tray
+  while keeping wake detection alive; the tray menu opens the window,
+  pauses/resumes, opens settings, or quits. Other platforms keep the same
+  status card and model without a native tray icon.
 - **Failure guidance.** Permission denied, missing microphone, Muse launch
   failure/timeout, target/draft/clipboard conflicts, and uncertain send are
   distinct plain-language states; the uncertain-send state never retries.

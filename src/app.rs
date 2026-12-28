@@ -142,6 +142,7 @@ pub struct MusePotterApp {
     show_tray_hint: bool,
     hidden_to_tray: bool,
     quit_requested: bool,
+    restore_pause_after_setup: bool,
 }
 
 impl MusePotterApp {
@@ -215,6 +216,7 @@ impl MusePotterApp {
             show_tray_hint: settings.onboarding_completed,
             hidden_to_tray: false,
             quit_requested: false,
+            restore_pause_after_setup: false,
         };
         if app.setup.is_none() {
             app.restart_main_audio();
@@ -319,11 +321,30 @@ impl MusePotterApp {
     }
 
     fn restart_main_audio(&mut self) {
-        if self.setup.is_some() {
+        if !main_audio_allowed(self.setup.is_some(), self.flow.session_state()) {
             return;
+        }
+        if self.flow.session_state() == SessionState::Listening {
+            // A microphone or wake-word change replaces the detector; do not
+            // leave an old listening session active across that restart.
+            self.flow.abort_session_for_setup();
         }
         let choice = self.settings.wake_word;
         self.start_audio_for_choice(choice, None, AudioMode::Wake);
+    }
+
+    fn begin_setup_from_settings(&mut self, setup: WakeSetup) {
+        let was_paused = self.flow.session_state() == SessionState::Paused;
+        self.flow.abort_session_for_setup();
+        self.restore_pause_after_setup = was_paused;
+        self.stop_audio();
+        self.audio_fault = None;
+        self.reset_clip();
+        self.setup = Some(setup);
+        self.setup_error = None;
+        self.show_settings = false;
+        self.delete_confirm = false;
+        self.capturing_shortcut = false;
     }
 
     fn reset_clip(&mut self) {
@@ -722,15 +743,11 @@ impl MusePotterApp {
                     WakeWordChoice::Default => SetupChoice::Default,
                     WakeWordChoice::Custom => SetupChoice::Custom,
                 };
-                self.stop_audio();
-                self.reset_clip();
-                self.setup = Some(WakeSetup::for_trial(
+                self.begin_setup_from_settings(WakeSetup::for_trial(
                     WakeSetupOrigin::Settings,
                     setup_choice,
                     bytes.clone(),
                 ));
-                self.setup_error = None;
-                self.show_settings = false;
                 if !self.start_audio_bytes(&bytes, AudioMode::Trial) {
                     self.setup_error = Some(match &self.audio_fault {
                         Some(fault) => text::audio_fault_text(fault).to_string(),
@@ -856,16 +873,26 @@ impl MusePotterApp {
             None => return,
         };
         let bytes = setup.trial_bytes.clone();
+        let had_custom = self.profile_store.has_custom();
         let mut backup_custom = None;
         if choice == SetupChoice::Custom {
             let Some(bytes) = bytes else {
                 self.setup_error = Some(text::custom_unavailable_text().to_string());
                 return;
             };
-            if self.profile_store.has_custom() {
-                backup_custom = self.profile_store.load_custom_bytes().ok();
+            if had_custom {
+                match self.profile_store.load_custom_bytes() {
+                    Ok(old) => backup_custom = Some(old),
+                    Err(_) => {
+                        self.setup_error = Some(text::custom_save_failed_text().to_string());
+                        return;
+                    }
+                }
             }
             if self.profile_store.save_custom(&bytes).is_err() {
+                let _ = self
+                    .profile_store
+                    .restore_custom(backup_custom.as_deref(), had_custom);
                 self.setup_error = Some(text::custom_save_failed_text().to_string());
                 return;
             }
@@ -883,15 +910,15 @@ impl MusePotterApp {
             .is_err()
         {
             if choice == SetupChoice::Custom {
-                if let Some(old) = backup_custom {
-                    let _ = self.profile_store.save_custom(&old);
-                } else {
-                    let _ = self.profile_store.delete_custom();
-                }
+                let _ = self
+                    .profile_store
+                    .restore_custom(backup_custom.as_deref(), had_custom);
             }
             self.setup_error = Some(text::settings_save_failed_text().to_string());
             return;
         }
+        let restore_pause = self.restore_pause_after_setup;
+        self.restore_pause_after_setup = false;
         self.setup = None;
         self.setup_error = None;
         self.stop_audio();
@@ -902,6 +929,9 @@ impl MusePotterApp {
         } else {
             self.show_settings = true;
             self.delete_confirm = false;
+        }
+        if restore_pause {
+            let _ = self.flow.pause();
         }
         self.restart_main_audio();
     }
@@ -914,11 +944,17 @@ impl MusePotterApp {
         self.audio_fault = None;
         match origin {
             Some(WakeSetupOrigin::FirstRun) => {
+                self.restore_pause_after_setup = false;
                 self.setup = Some(WakeSetup::new(WakeSetupOrigin::FirstRun));
             }
             _ => {
+                let restore_pause = self.restore_pause_after_setup;
+                self.restore_pause_after_setup = false;
                 self.setup = None;
                 self.show_settings = true;
+                if restore_pause {
+                    let _ = self.flow.pause();
+                }
                 self.restart_main_audio();
             }
         }
@@ -988,7 +1024,7 @@ impl MusePotterApp {
         let stage = setup.stage.clone();
         let session_count = setup.session.valid_count();
         let can_add_more = setup.can_add_more();
-        let can_try = setup.can_try_custom();
+        let can_return_to_recording = setup.can_return_to_custom_recording();
         let last_quality = setup.last_quality;
         let detected = setup.trial_detected();
         let has_trial_bytes = setup.trial_bytes.is_some();
@@ -1181,7 +1217,7 @@ impl MusePotterApp {
                                     {
                                         action = Some(SetupAction::Abandon);
                                     }
-                                } else if choice == SetupChoice::Custom && can_try {
+                                } else if choice == SetupChoice::Custom && can_return_to_recording {
                                     if ui::secondary_button(ui, text::back_button_text()).clicked()
                                     {
                                         action = Some(SetupAction::BackToRecording);
@@ -1757,18 +1793,10 @@ impl MusePotterApp {
         match action {
             SettingsAction::Change { row, next } => self.apply_settings_change(row, next),
             SettingsAction::OpenChangeWake => {
-                self.show_settings = false;
-                self.stop_audio();
-                self.reset_clip();
-                self.setup = Some(WakeSetup::new(WakeSetupOrigin::Settings));
-                self.setup_error = None;
+                self.begin_setup_from_settings(WakeSetup::new(WakeSetupOrigin::Settings));
             }
             SettingsAction::RerecordWake => {
-                self.show_settings = false;
-                self.stop_audio();
-                self.reset_clip();
-                self.setup = Some(WakeSetup::for_rerecord(WakeSetupOrigin::Settings));
-                self.setup_error = None;
+                self.begin_setup_from_settings(WakeSetup::for_rerecord(WakeSetupOrigin::Settings));
             }
             SettingsAction::TrialWake => self.start_trial_from_settings(),
             SettingsAction::StartDeleteConfirm => self.delete_confirm = true,
@@ -1875,6 +1903,10 @@ impl eframe::App for MusePotterApp {
     }
 }
 
+fn main_audio_allowed(has_setup: bool, state: SessionState) -> bool {
+    !has_setup && state != SessionState::Paused
+}
+
 fn shortcut_is_ready(status: &ShortcutStatus) -> bool {
     matches!(status, ShortcutStatus::Detected { .. })
 }
@@ -1963,4 +1995,17 @@ pub fn run(options: AppOptions) -> eframe::Result {
         native_options,
         Box::new(move |cc| Ok(Box::new(MusePotterApp::new(cc, options)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_state_keeps_main_audio_closed_until_resume() {
+        assert!(!main_audio_allowed(false, SessionState::Paused));
+        assert!(!main_audio_allowed(true, SessionState::Waiting));
+        assert!(main_audio_allowed(false, SessionState::Waiting));
+        assert!(main_audio_allowed(false, SessionState::Listening));
+    }
 }

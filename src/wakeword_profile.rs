@@ -313,6 +313,21 @@ impl WakeWordProfileStore {
         }
     }
 
+    /// Returns the saved slot to the state it had before a failed commit:
+    /// restore the backed-up file when there was one, remove a new file when
+    /// there was none, and otherwise leave the existing file untouched.
+    pub fn restore_custom(
+        &self,
+        backup: Option<&[u8]>,
+        had_custom: bool,
+    ) -> Result<(), WakeWordProfileError> {
+        match backup {
+            Some(old) => self.save_custom(old),
+            None if !had_custom => self.delete_custom().map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
     /// Loads the detection data for the selected slot. An explicit CLI
     /// override is used for the standard slot during development.
     pub fn load_asset_bytes(
@@ -458,6 +473,17 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec![CUSTOM_FILE_NAME.to_string()]);
+
+        // Invalid replacements never touch the saved file, and a failed
+        // commit can restore the previous backup or remove a brand-new file.
+        assert!(store.save_custom(b"not detection data").is_err());
+        assert_eq!(store.load_custom_bytes().unwrap(), bytes);
+        store.delete_custom().unwrap();
+        store.restore_custom(Some(&bytes), true).unwrap();
+        assert_eq!(store.load_custom_bytes().unwrap(), bytes);
+        store.restore_custom(None, false).unwrap();
+        assert!(!store.has_custom());
+        store.save_custom(&bytes).unwrap();
 
         assert!(store.delete_custom().unwrap());
         assert!(!store.has_custom());

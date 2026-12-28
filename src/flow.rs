@@ -392,6 +392,29 @@ impl VoiceFlow {
         }
     }
 
+    /// Stops any active delivery and returns a paused session to waiting
+    /// before onboarding, trial, or wake-word changes take over the app.
+    pub fn abort_session_for_setup(&mut self) {
+        match self.session.state() {
+            SessionState::Listening => self.cancel_with_status(FlowStatus::Cancelled),
+            SessionState::Paused => {
+                let _ = self.session.resume();
+            }
+            SessionState::Waiting => {}
+        }
+        self.preparation.abandon();
+        self.stage = FlowStage::WaitingForWake;
+        self.status = FlowStatus::Idle;
+        self.detection_resume_pending = false;
+        self.utterance_ready = false;
+        self.muse_ready = false;
+        self.delivery_started = false;
+        self.send_due = None;
+        self.attachment_started = false;
+        self.enter_sent = false;
+        self.wav_path = None;
+    }
+
     fn cancel_with_status(&mut self, status: FlowStatus) {
         let cleanup = self.attachment.cancel_active();
         self.apply_cleanup_flags(cleanup);
@@ -1098,6 +1121,33 @@ mod tests {
             assert_eq!(stored_wavs(&f.store_dir), 0);
             assert!(display_keys(&f.keys).is_empty());
         }
+    }
+
+    #[test]
+    fn abort_for_setup_cancels_active_delivery_and_clears_pause() {
+        let mut f = fixture(true, Duration::ZERO, RUNNING);
+        assert!(f.flow.on_wake_detected());
+        f.flow.on_utterance_ready(&[0.2f32; 100], 1_000);
+        f.flow.tick();
+        assert_eq!(f.flow.stage(), FlowStage::ReadyToSend);
+        assert_eq!(stored_wavs(&f.store_dir), 1);
+
+        f.flow.abort_session_for_setup();
+        assert_eq!(f.flow.session_state(), SessionState::Waiting);
+        assert_eq!(f.flow.status(), FlowStatus::Idle);
+        assert_eq!(f.flow.stage(), FlowStage::WaitingForWake);
+        assert_eq!(stored_wavs(&f.store_dir), 0);
+        assert!(!f.flow.take_detection_resume());
+        assert!(!display_keys(&f.keys).iter().any(|k| k == "Enter"));
+        f.flow.tick();
+        assert!(!display_keys(&f.keys).iter().any(|k| k == "Enter"));
+        assert_eq!(f.flow.status(), FlowStatus::Idle);
+
+        let mut paused = fixture(true, Duration::ZERO, RUNNING);
+        assert!(paused.flow.pause());
+        paused.flow.abort_session_for_setup();
+        assert_eq!(paused.flow.session_state(), SessionState::Waiting);
+        assert_eq!(paused.flow.status(), FlowStatus::Idle);
     }
 
     #[test]
