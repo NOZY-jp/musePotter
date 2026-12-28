@@ -6,7 +6,8 @@ pub mod queue;
 pub mod vad;
 
 pub use capture::{
-    default_input_format, AudioCapture, AudioEvent, AudioFault, CaptureCommand, CaptureSettings,
+    default_input_format, default_input_format_for, input_device_names, record_clip, AudioCapture,
+    AudioEvent, AudioFault, CaptureCommand, CaptureSettings, RecordedClip,
 };
 pub use pipeline::{PipelineEvent, UtteranceRecorder, WakeAudioPipeline};
 pub use queue::{BoundedSampleQueue, PopResult};

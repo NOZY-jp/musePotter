@@ -10,7 +10,7 @@ use std::path::Path;
 
 use rustpotter::{
     AudioFmt, Endianness, Rustpotter, RustpotterConfig, SampleFormat, WakewordLoad, WakewordModel,
-    WakewordRef, WakewordRefBuildFromBuffers,
+    WakewordRef, WakewordRefBuildFromBuffers, WakewordSave,
 };
 use thiserror::Error;
 
@@ -22,6 +22,8 @@ pub enum WakeWordError {
     UnsupportedFormat,
     #[error("could not build personal wake-word reference: {0}")]
     ReferenceBuild(String),
+    #[error("could not save wake-word file: {0}")]
+    Save(String),
     #[error("could not load wake-word into detector: {0}")]
     Load(String),
     #[error("could not create detector: {0}")]
@@ -66,6 +68,19 @@ impl WakeWordAsset {
             WakewordRef::new_from_sample_buffers(name.into(), None, None, sample_map, mfcc_size)
                 .map_err(WakeWordError::ReferenceBuild)?;
         Ok(Self::Reference(reference))
+    }
+
+    /// Serializes a personal reference to detection-only bytes. A trained
+    /// model is already an opaque asset and is not re-saved from memory.
+    pub fn to_buffer(&self) -> Result<Vec<u8>, WakeWordError> {
+        match self {
+            Self::Reference(reference) => reference
+                .save_to_buffer()
+                .map_err(WakeWordError::ReferenceBuild),
+            Self::Model(_) => Err(WakeWordError::Save(
+                "standard model cannot be saved from memory".to_string(),
+            )),
+        }
     }
 }
 

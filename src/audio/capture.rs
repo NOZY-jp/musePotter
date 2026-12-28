@@ -5,6 +5,7 @@
 //! the stream and releases the microphone. Waiting audio stays in the bounded
 //! queue/pipeline memory only.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,7 +19,7 @@ use crate::wakeword::WakeWordDetector;
 use super::pipeline::{PipelineEvent, WakeAudioPipeline};
 use super::queue::{BoundedSampleQueue, PopResult};
 use super::vad::VadConfig;
-use super::AudioFormat;
+use super::{downmix_to_mono, AudioFormat};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioFault {
@@ -71,12 +72,39 @@ pub struct AudioCapture {
     join: Option<JoinHandle<()>>,
 }
 
-/// Queries the default microphone format before constructing a detector.
-pub fn default_input_format() -> Result<AudioFormat, AudioFault> {
+fn select_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
+    match name {
+        None => host.default_input_device(),
+        Some(wanted) => host
+            .input_devices()
+            .ok()?
+            .find(|device| device.name().ok().as_deref() == Some(wanted)),
+    }
+}
+
+/// Lists usable microphone names for the simple settings choice.
+pub fn input_device_names() -> Vec<String> {
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or(AudioFault::NoInputDevice)?;
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devices
+        .filter_map(|device| device.name().ok())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Queries a microphone format before constructing a detector.
+pub fn default_input_format() -> Result<AudioFormat, AudioFault> {
+    default_input_format_for(None)
+}
+
+pub fn default_input_format_for(device_name: Option<&str>) -> Result<AudioFormat, AudioFault> {
+    let host = cpal::default_host();
+    let device = select_input_device(&host, device_name).ok_or(AudioFault::NoInputDevice)?;
     let supported = device
         .default_input_config()
         .map_err(map_default_config_error)?;
@@ -99,13 +127,23 @@ impl AudioCapture {
         events: Sender<AudioEvent>,
         settings: CaptureSettings,
     ) -> Result<Self, AudioFault> {
+        Self::start_input_with_device(detector, events, settings, None)
+    }
+
+    pub fn start_input_with_device(
+        detector: WakeWordDetector,
+        events: Sender<AudioEvent>,
+        settings: CaptureSettings,
+        device_name: Option<&str>,
+    ) -> Result<Self, AudioFault> {
+        let device_name = device_name.map(str::to_string);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<AudioFormat, AudioFault>>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<CaptureCommand>();
 
         let join = thread::Builder::new()
             .name("muse-potter-audio".to_string())
             .spawn(move || {
-                run_capture_thread(detector, events, settings, cmd_rx, ready_tx);
+                run_capture_thread(detector, events, settings, device_name, cmd_rx, ready_tx);
             })
             .map_err(|err| AudioFault::Backend(err.to_string()))?;
 
@@ -175,11 +213,12 @@ fn run_capture_thread(
     detector: WakeWordDetector,
     events: Sender<AudioEvent>,
     settings: CaptureSettings,
+    device_name: Option<String>,
     commands: Receiver<CaptureCommand>,
     ready: Sender<Result<AudioFormat, AudioFault>>,
 ) {
     let host = cpal::default_host();
-    let Some(device) = host.default_input_device() else {
+    let Some(device) = select_input_device(&host, device_name.as_deref()) else {
         let _ = ready.send(Err(AudioFault::NoInputDevice));
         return;
     };
@@ -330,7 +369,23 @@ where
     T: SizedSample + Sample,
     f32: FromSample<T>,
 {
-    let err_fn = move |err: cpal::StreamError| {
+    let err_fn = stream_error_handler(fault_slot);
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                queue.push_iter(data.iter().map(|sample| f32::from_sample(*sample)));
+            },
+            err_fn,
+            None,
+        )
+        .map_err(map_build_error)
+}
+
+fn stream_error_handler(
+    fault_slot: Arc<Mutex<Option<AudioFault>>>,
+) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    move |err: cpal::StreamError| {
         let fault = map_stream_error(err);
         let mut slot = fault_slot
             .lock()
@@ -338,12 +393,123 @@ where
         if slot.is_none() {
             *slot = Some(fault);
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedClip {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Records one short mono clip from the chosen microphone. The stream is
+/// dropped before returning, releasing the microphone; nothing is written to
+/// disk here.
+pub fn record_clip(
+    device_name: Option<&str>,
+    duration: Duration,
+    level: Option<Arc<AtomicU32>>,
+) -> Result<RecordedClip, AudioFault> {
+    let host = cpal::default_host();
+    let device = select_input_device(&host, device_name).ok_or(AudioFault::NoInputDevice)?;
+    let supported = device
+        .default_input_config()
+        .map_err(map_default_config_error)?;
+    let format = AudioFormat {
+        sample_rate: supported.sample_rate().0,
+        channels: supported.channels().max(1),
     };
+    let config: cpal::StreamConfig = supported.config();
+    let collected: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let fault_slot: Arc<Mutex<Option<AudioFault>>> = Arc::new(Mutex::new(None));
+    let level = level.unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
+
+    let build_result = match supported.sample_format() {
+        cpal::SampleFormat::F32 => build_collect_stream::<f32>(
+            &device,
+            &config,
+            collected.clone(),
+            fault_slot.clone(),
+            level,
+        ),
+        cpal::SampleFormat::I16 => build_collect_stream::<i16>(
+            &device,
+            &config,
+            collected.clone(),
+            fault_slot.clone(),
+            level,
+        ),
+        cpal::SampleFormat::U16 => build_collect_stream::<u16>(
+            &device,
+            &config,
+            collected.clone(),
+            fault_slot.clone(),
+            level,
+        ),
+        cpal::SampleFormat::I32 => build_collect_stream::<i32>(
+            &device,
+            &config,
+            collected.clone(),
+            fault_slot.clone(),
+            level,
+        ),
+        other => Err(AudioFault::UnsupportedFormat(other.to_string())),
+    };
+    let stream = build_result?;
+    stream.play().map_err(map_play_error)?;
+    thread::sleep(duration);
+    drop(stream);
+    if let Some(fault) = fault_slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+    {
+        return Err(fault);
+    }
+    let interleaved = collected
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let mut mono = Vec::new();
+    downmix_to_mono(&interleaved, format.channels, &mut mono);
+    Ok(RecordedClip {
+        samples: mono,
+        sample_rate: format.sample_rate,
+        channels: format.channels,
+    })
+}
+
+fn build_collect_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    collected: Arc<Mutex<Vec<f32>>>,
+    fault_slot: Arc<Mutex<Option<AudioFault>>>,
+    level: Arc<AtomicU32>,
+) -> Result<cpal::Stream, AudioFault>
+where
+    T: SizedSample + Sample,
+    f32: FromSample<T>,
+{
+    let err_fn = stream_error_handler(fault_slot);
     device
         .build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                queue.push_iter(data.iter().map(|sample| f32::from_sample(*sample)));
+                let mut peak = 0.0f32;
+                let mut buffer = collected
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                buffer.reserve(data.len());
+                for sample in data {
+                    let value = f32::from_sample(*sample);
+                    peak = peak.max(value.abs());
+                    buffer.push(value);
+                }
+                drop(buffer);
+                let previous = f32::from_bits(level.load(Ordering::Relaxed));
+                let smoothed = (previous * 0.65 + peak.clamp(0.0, 1.0) * 0.35).clamp(0.0, 1.0);
+                level.store(smoothed.to_bits(), Ordering::Relaxed);
             },
             err_fn,
             None,

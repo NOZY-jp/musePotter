@@ -2,10 +2,25 @@
 
 Cross-platform wake-word launcher for Muse using Rustpotter and egui.
 
-## Current status: M3 hands-free voice pipeline
+## Current status: M4 Windows MVP UI and personal wake word
 
-This checkout builds on the M1 foundation (#4–#8) with the M3 voice
-pipeline (#13–#16, #24, #25):
+This checkout builds on the M1 foundation (#4–#8) and M3 hands-free voice
+pipeline (#13–#16, #24, #25) with the beginner-friendly first-run/settings UI
+and personal wake-word registration (#11, #12, #17, #18):
+
+- **#11** Personal wake word from 3–8 short recordings with quiet/clipping/
+  noise/short feedback, trial before commit, save/reload/re-record/delete,
+  and detection-only storage (original recordings stay in memory).
+- **#12** First-run two-choice screen between the `Hey Muse` slot and a
+  personal recording; trial calls never attach to or send to Muse.
+- **#17** Muse-styled settings (microphone, sensitivity, auto-send wait,
+  start at login), window-close-to-tray resident mode on Windows, and pause
+  that releases the microphone.
+- **#18** Plain-language recovery states for microphone permission/absence,
+  Muse launch/attach failures, and uncertain sends, plus an automatic
+  shortcut re-capture fallback only when auto-detection fails.
+
+The rest of this section describes the earlier M3 pipeline:
 
 - **#13** VAD starts on the post-wake mono stream with 6 s speech-start wait,
   1.5 s trailing silence, and 60 s maximum; wake phrase is excluded and
@@ -26,9 +41,12 @@ pipeline (#13–#16, #24, #25):
   after send, safe cancel/failure cleanup, and dead-process orphan cleanup on
   next startup.
 
-See [`docs/m3-voice-pipeline.md`](docs/m3-voice-pipeline.md) for the M3 module
-map, safety decisions, and remaining real-device checks, and
-[`docs/m1-foundation.md`](docs/m1-foundation.md) for the M1 foundation.
+See [`docs/m4-mvp-ui-wakeword.md`](docs/m4-mvp-ui-wakeword.md) for the M4
+module map, UI/settings behavior, and remaining device checks,
+[`docs/ui-muse-reference.md`](docs/ui-muse-reference.md) for the Muse visual
+reference, [`docs/m3-voice-pipeline.md`](docs/m3-voice-pipeline.md) for the M3
+pipeline, and [`docs/m1-foundation.md`](docs/m1-foundation.md) for the M1
+foundation.
 
 **No Whisper or other local speech-to-text engine is bundled.** Waiting audio
 stays in memory only; only a VAD-confirmed utterance becomes a temporary WAV
@@ -77,7 +95,8 @@ cargo run -- --dev
 
 UI strings live in `src/text.rs` and stay in plain Japanese. A unit test
 rejects technical jargon such as model names, audio-processing terms, or
-implementation names in those strings.
+implementation names in those strings, including the new onboarding,
+recording feedback, settings, and tray copy.
 
 ## License
 
