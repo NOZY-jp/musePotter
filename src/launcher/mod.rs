@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod chord;
+pub mod presence;
 pub mod shortcuts;
 
 use std::path::PathBuf;
@@ -157,6 +158,40 @@ impl MuseLauncher {
 
     pub fn is_quick_access_open(&self) -> bool {
         self.quick_access_open
+    }
+
+    /// Ensures the overlay is open for an utterance without toggling an
+    /// already-open overlay closed. If we are already tracking it as open, the
+    /// existing overlay is reused and no shortcut is sent.
+    pub fn ensure_quick_access_open(&mut self) -> Result<OpenResult, backend::LaunchError> {
+        self.refresh();
+        if self.quick_access_open {
+            return Ok(OpenResult {
+                used_manual_shortcut: matches!(self.effective_access(), EffectiveAccess::Manual(_)),
+            });
+        }
+        self.open_quick_access()
+    }
+
+    /// Toggles the overlay closed only when it is tracked as open. Callers
+    /// must first verify that the foreground target is still Muse so no key
+    /// can be delivered to another application.
+    pub fn close_quick_access(&mut self) -> Result<(), backend::LaunchError> {
+        self.refresh();
+        if !self.quick_access_open {
+            return Ok(());
+        }
+        match self.effective_access() {
+            EffectiveAccess::Automatic(chord) | EffectiveAccess::Manual(chord) => {
+                self.key_sender.send_chord(&chord)?;
+                self.quick_access_open = false;
+                Ok(())
+            }
+            EffectiveAccess::Disabled => Err(backend::LaunchError::ShortcutDisabled),
+            EffectiveAccess::Unavailable => Err(backend::LaunchError::ShortcutUnavailable(
+                format!("{:?}", self.status),
+            )),
+        }
     }
 
     /// Called when the conversation/session confirms the overlay is closed.
@@ -332,6 +367,22 @@ mod tests {
         ));
         assert!(!launcher.is_quick_access_open());
         assert!(keys.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ensure_reuses_open_overlay_without_retoggle_and_close_toggles() {
+        let (mut launcher, keys, _) = shared_launcher(detected("test"));
+        launcher.ensure_quick_access_open().unwrap();
+        assert_eq!(keys.sent.lock().unwrap().len(), 1);
+        launcher.ensure_quick_access_open().unwrap();
+        assert_eq!(keys.sent.lock().unwrap().len(), 1);
+        assert!(launcher.is_quick_access_open());
+
+        launcher.close_quick_access().unwrap();
+        assert_eq!(keys.sent.lock().unwrap().len(), 2);
+        assert!(!launcher.is_quick_access_open());
+        launcher.close_quick_access().unwrap();
+        assert_eq!(keys.sent.lock().unwrap().len(), 2);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use muse_potter::app::{self, AppOptions};
-use muse_potter::cli::{help_text, parse_args, Command};
+use muse_potter::cli::{parse_args, Command};
 use muse_potter::launcher::{EffectiveAccess, MuseLauncher};
 use muse_potter::text;
 
@@ -16,18 +16,26 @@ fn main() -> ExitCode {
 
     match command {
         Command::Help => {
-            print!("{}", help_text());
+            print!("{}", text::help_text());
             ExitCode::SUCCESS
         }
         Command::Version => {
             println!("Muse Potter {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Command::RunGui { wakeword, dev_mode } => {
-            match app::run(AppOptions { wakeword, dev_mode }) {
+        Command::RunGui {
+            wakeword,
+            dev_mode,
+            dev_auto_send,
+        } => {
+            match app::run(AppOptions {
+                wakeword,
+                dev_mode,
+                dev_auto_send,
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => {
-                    eprintln!("画面を開けませんでした。");
+                    eprintln!("{}", text::ui_open_failed_text());
                     ExitCode::FAILURE
                 }
             }
@@ -65,11 +73,11 @@ fn main() -> ExitCode {
         }
         Command::LaunchMuse => match MuseLauncher::system().launch_muse_hatch() {
             Ok(()) => {
-                println!("Muse を開きました。");
+                println!("{}", text::muse_opened_text());
                 ExitCode::SUCCESS
             }
             Err(_) => {
-                println!("Muse を開けませんでした。Muse の設定を確認してください。");
+                println!("{}", text::muse_open_failed_text());
                 ExitCode::FAILURE
             }
         },

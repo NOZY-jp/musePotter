@@ -1,22 +1,28 @@
 //! Shared single-stream audio pipeline.
 //!
-//! One capture stream feeds the wake-word detector and, once triggered, the
-//! utterance recorder. The stream is never reopened after detection; a bounded
-//! pre-roll keeps the latest audio in memory so the beginning of the utterance
-//! is not lost while the detector makes up its mind. Waiting audio is only held
-//! in memory and is never written to disk or sent anywhere.
-
-use std::collections::VecDeque;
+//! One capture stream feeds the wake-word detector. Immediately after a wake
+//! event the post-wake stream drives the utterance recorder and the voice
+//! activity detector on the same mono samples; the wake phrase itself is not
+//! part of the utterance. Waiting audio is held in memory only and is never
+//! written to disk or sent anywhere.
 
 use crate::wakeword::{WakeDetector, WakeEvent};
 
+use super::vad::{VadConfig, VadEvent, VoiceActivityDetector};
 use super::{downmix_to_mono, AudioFormat};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PipelineEvent {
     Wake(WakeEvent),
-    /// The bounded utterance buffer reached its limit and stopped growing.
-    UtteranceFull,
+    SpeechStarted,
+    /// The utterance ended on silence; these mono samples are ready to be
+    /// finalized as the session WAV.
+    UtteranceReady {
+        samples: Vec<f32>,
+        sample_rate: u32,
+    },
+    NoSpeech,
+    UtteranceTimeout,
 }
 
 pub struct UtteranceRecorder {
@@ -42,33 +48,24 @@ impl UtteranceRecorder {
 pub struct WakeAudioPipeline<D: WakeDetector> {
     detector: D,
     format: AudioFormat,
+    vad_config: VadConfig,
     frame_len: usize,
     frame_buffer: Vec<f32>,
-    pre_roll: VecDeque<f32>,
-    pre_roll_capacity: usize,
+    vad: Option<VoiceActivityDetector>,
     recorder: Option<UtteranceRecorder>,
-    utterance_limit: usize,
 }
 
 impl<D: WakeDetector> WakeAudioPipeline<D> {
-    pub fn new(
-        detector: D,
-        format: AudioFormat,
-        pre_roll_secs: f32,
-        max_utterance_secs: f32,
-    ) -> Self {
+    pub fn new(detector: D, format: AudioFormat, vad_config: VadConfig) -> Self {
         let frame_len = detector.frame_len().max(1);
-        let pre_roll_capacity = (format.sample_rate as f32 * pre_roll_secs.max(0.0)) as usize;
-        let utterance_limit = (format.sample_rate as f32 * max_utterance_secs.max(0.0)) as usize;
         Self {
             detector,
             format,
+            vad_config,
             frame_len,
             frame_buffer: Vec::with_capacity(frame_len),
-            pre_roll: VecDeque::with_capacity(pre_roll_capacity),
-            pre_roll_capacity,
+            vad: None,
             recorder: None,
-            utterance_limit: utterance_limit.max(1),
         }
     }
 
@@ -80,6 +77,10 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
         &mut self.detector
     }
 
+    pub fn is_capturing_utterance(&self) -> bool {
+        self.vad.is_some()
+    }
+
     pub fn push_interleaved(&mut self, interleaved: &[f32]) -> Vec<PipelineEvent> {
         let mut mono = Vec::new();
         downmix_to_mono(interleaved, self.format.channels, &mut mono);
@@ -89,30 +90,20 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
     pub fn push_mono(&mut self, samples: &[f32]) -> Vec<PipelineEvent> {
         let mut events = Vec::new();
         for &sample in samples {
-            if self.pre_roll_capacity > 0 {
-                if self.pre_roll.len() >= self.pre_roll_capacity {
-                    self.pre_roll.pop_front();
-                }
-                self.pre_roll.push_back(sample);
-            }
-
-            if let Some(recorder) = self.recorder.as_mut() {
-                if !recorder.full && recorder.samples.len() < recorder.limit {
-                    recorder.samples.push(sample);
-                    if recorder.samples.len() >= recorder.limit {
-                        recorder.full = true;
-                        events.push(PipelineEvent::UtteranceFull);
-                    }
-                }
+            if self.vad.is_some() {
+                self.capture_sample(sample, &mut events);
+                continue;
             }
 
             self.frame_buffer.push(sample);
             if self.frame_buffer.len() == self.frame_len {
                 if let Some(wake) = self.detector.process_frame(&self.frame_buffer) {
-                    // The detector has disarmed itself, so this call can only
-                    // happen once until the session resumes it.
-                    self.start_utterance();
                     events.push(PipelineEvent::Wake(wake));
+                    // The triggering frame belongs to the wake call, not the
+                    // request. Start recording/VAD on the next sample.
+                    self.start_conversation();
+                    self.frame_buffer.clear();
+                    continue;
                 }
                 self.frame_buffer.clear();
             }
@@ -120,17 +111,71 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
         events
     }
 
-    fn start_utterance(&mut self) {
-        let mut samples: Vec<f32> = self.pre_roll.iter().copied().collect();
-        if samples.len() > self.utterance_limit {
-            let excess = samples.len() - self.utterance_limit;
-            samples.drain(0..excess);
+    fn capture_sample(&mut self, sample: f32, events: &mut Vec<PipelineEvent>) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            if !recorder.full && recorder.samples.len() < recorder.limit {
+                recorder.samples.push(sample);
+                if recorder.samples.len() >= recorder.limit {
+                    recorder.full = true;
+                }
+            }
         }
-        let full = samples.len() >= self.utterance_limit;
+
+        let Some(event) = self.vad.as_mut().and_then(|vad| vad.push_sample(sample)) else {
+            return;
+        };
+
+        match event {
+            VadEvent::SpeechStarted => events.push(PipelineEvent::SpeechStarted),
+            VadEvent::UtteranceComplete => {
+                let bounds = self.vad.as_ref().and_then(|vad| vad.speech_bounds());
+                let recorded = self
+                    .recorder
+                    .take()
+                    .map(UtteranceRecorder::into_samples)
+                    .unwrap_or_default();
+                self.vad = None;
+                let trimmed = match bounds {
+                    Some((start, end)) if end <= recorded.len() && end > start => {
+                        recorded[start..end].to_vec()
+                    }
+                    _ => Vec::new(),
+                };
+                if trimmed.is_empty() {
+                    events.push(PipelineEvent::NoSpeech);
+                } else {
+                    events.push(PipelineEvent::UtteranceReady {
+                        samples: trimmed,
+                        sample_rate: self.format.sample_rate,
+                    });
+                }
+            }
+            VadEvent::NoSpeech => {
+                self.recorder = None;
+                self.vad = None;
+                events.push(PipelineEvent::NoSpeech);
+            }
+            VadEvent::UtteranceTimeout => {
+                self.recorder = None;
+                self.vad = None;
+                events.push(PipelineEvent::UtteranceTimeout);
+            }
+        }
+    }
+
+    fn start_conversation(&mut self) {
+        let max_samples = ((self.format.sample_rate as u64
+            * self.vad_config.max_utterance_ms.max(1) as u64)
+            / 1000)
+            .max(1) as usize;
+        self.vad = Some(VoiceActivityDetector::new(
+            self.format.sample_rate,
+            self.vad_config,
+        ));
         self.recorder = Some(UtteranceRecorder {
-            samples,
-            limit: self.utterance_limit,
-            full,
+            samples: Vec::new(),
+            limit: max_samples,
+            full: false,
         });
     }
 
@@ -150,13 +195,13 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
     pub fn resume_detection(&mut self) {
         self.detector.resume();
         self.frame_buffer.clear();
-        self.pre_roll.clear();
         self.recorder = None;
+        self.vad = None;
     }
 
     pub fn cancel_utterance(&mut self) {
         self.recorder = None;
-        self.pre_roll.clear();
+        self.vad = None;
         self.frame_buffer.clear();
     }
 }
@@ -164,11 +209,11 @@ impl<D: WakeDetector> WakeAudioPipeline<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wakeword::{WakeDetector, WakeEvent};
     use std::sync::{Arc, Mutex};
 
     struct MockDetector {
         frame_len: usize,
-        frames_seen: usize,
         paused: bool,
         armed: bool,
         pause_calls: Arc<Mutex<usize>>,
@@ -179,7 +224,6 @@ mod tests {
         fn new(frame_len: usize) -> Self {
             Self {
                 frame_len,
-                frames_seen: 0,
                 paused: false,
                 armed: true,
                 pause_calls: Arc::new(Mutex::new(0)),
@@ -194,7 +238,6 @@ mod tests {
         }
 
         fn process_frame(&mut self, frame: &[f32]) -> Option<WakeEvent> {
-            self.frames_seen += 1;
             if self.paused || !self.armed {
                 return None;
             }
@@ -222,60 +265,109 @@ mod tests {
         }
     }
 
-    fn format() -> AudioFormat {
+    fn format(channels: u16) -> AudioFormat {
         AudioFormat {
             sample_rate: 100,
-            channels: 1,
+            channels,
+        }
+    }
+
+    fn fast_vad() -> VadConfig {
+        VadConfig {
+            frame_ms: 10,
+            start_timeout_ms: 500,
+            silence_timeout_ms: 20,
+            max_utterance_ms: 1_000,
+            speech_rms_threshold: 0.02,
+            onset_frames: 1,
         }
     }
 
     #[test]
-    fn keeps_capture_stream_and_preserves_utterance_start() {
-        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(4), format(), 0.05, 1.0);
-        // 5 pre-roll samples (0.05s at 100Hz), then trigger in frame 3.
-        let mut stream = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 1.0, 0.8, 0.9];
-        let events = pipeline.push_mono(&stream);
+    fn starts_utterance_after_wake_without_wake_phrase() {
+        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(4), format(1), fast_vad());
+        // The detector frame starts with the wake call; the loud sample is
+        // inside the triggering frame and must not enter the utterance.
+        let events = pipeline.push_mono(&[0.1, 0.2, 0.3, 1.0]);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], PipelineEvent::Wake(_)));
+        assert!(pipeline.is_capturing_utterance());
+        assert_eq!(pipeline.recording_samples().unwrap(), &[] as &[f32]);
 
-        // Pre-roll snapshot (last 5 before the triggering frame's samples were
-        // appended) plus the triggering frame and any further samples share one
-        // continuous in-memory buffer; no sample between detection and
-        // recording is missing.
-        let recorded = pipeline.recording_samples().unwrap().to_vec();
-        let tail = &stream[stream.len() - recorded.len()..];
-        assert_eq!(recorded, tail);
-
-        // Continuing the same stream appends to the same utterance without
-        // reopening the device or emitting a second wake event.
-        stream = vec![0.95, 0.99, 0.01, 0.02];
-        let events = pipeline.push_mono(&stream);
-        assert!(events.is_empty());
-        let recorded = pipeline.recording_samples().unwrap();
-        assert!(recorded.ends_with(&[0.95, 0.99, 0.01, 0.02]));
+        // Speech immediately after the wake frame, then trailing silence.
+        let events = pipeline.push_mono(&[0.4, 0.4, 0.4, 0.0, 0.0]);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], PipelineEvent::SpeechStarted));
+        match &events[1] {
+            PipelineEvent::UtteranceReady {
+                samples,
+                sample_rate,
+            } => {
+                assert_eq!(*sample_rate, 100);
+                assert_eq!(samples, &vec![0.4, 0.4, 0.4]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!pipeline.is_capturing_utterance());
     }
 
     #[test]
-    fn interleaved_stereo_is_downmixed_for_shared_pipeline() {
-        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(4), format(), 0.0, 1.0);
-        let events = pipeline.push_interleaved(&[0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 1.0, 1.0]);
-        assert_eq!(events.len(), 1);
-    }
-
-    #[test]
-    fn utterance_buffer_is_bounded_and_reports_full_once() {
-        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(2), format(), 0.0, 0.04);
-        // 4 samples limit at 100Hz.
-        let events = pipeline.push_mono(&[1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    fn interleaved_stereo_is_downmixed_and_recorded_as_mono() {
+        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(2), format(2), fast_vad());
+        // Two stereo frames (4 interleaved samples) produce two mono frames;
+        // the second mono frame is loud enough to trigger the mock detector.
+        let events = pipeline.push_interleaved(&[0.1, 0.1, 0.2, 0.2]);
+        assert_eq!(events.len(), 0);
+        let events = pipeline.push_interleaved(&[0.2, 0.2, 1.0, 1.0]);
         assert!(matches!(events[0], PipelineEvent::Wake(_)));
-        let full_count = events
+
+        // Two more stereo speech frames, then trailing silence.
+        let events = pipeline.push_interleaved(&[0.4, 0.6, 0.2, 0.4, 0.4, 0.6]);
+        assert!(matches!(events[0], PipelineEvent::SpeechStarted));
+        let events = pipeline.push_interleaved(&[0.0, 0.0, 0.0, 0.0]);
+        let ready = events
             .iter()
-            .filter(|event| matches!(event, PipelineEvent::UtteranceFull))
-            .count();
-        assert_eq!(full_count, 1);
-        let recorded = pipeline.recording_samples().unwrap();
-        assert_eq!(recorded.len(), 4);
-        assert!(pipeline.recorder.as_ref().unwrap().is_full());
+            .find_map(|event| match event {
+                PipelineEvent::UtteranceReady {
+                    samples,
+                    sample_rate,
+                } => Some((samples.clone(), *sample_rate)),
+                _ => None,
+            })
+            .expect("stereo speech complete");
+        assert_eq!(ready.1, 100);
+        // 0.4/0.6 -> 0.5, 0.2/0.4 -> 0.3, 0.4/0.6 -> 0.5, all mono samples.
+        assert_eq!(ready.0, vec![0.5, 0.3, 0.5]);
+    }
+
+    #[test]
+    fn no_speech_timeout_discards_recording() {
+        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(2), format(1), fast_vad());
+        let events = pipeline.push_mono(&[1.0, 1.0]);
+        assert!(matches!(events[0], PipelineEvent::Wake(_)));
+        let mut events = Vec::new();
+        for _ in 0..60 {
+            events.extend(pipeline.push_mono(&[0.0]));
+        }
+        assert!(events.iter().any(|e| matches!(e, PipelineEvent::NoSpeech)));
+        assert!(pipeline.recording_samples().is_none());
+    }
+
+    #[test]
+    fn max_length_timeout_never_produces_final_wav() {
+        let mut pipeline = WakeAudioPipeline::new(MockDetector::new(2), format(1), fast_vad());
+        pipeline.push_mono(&[1.0, 1.0]);
+        let mut events = Vec::new();
+        for _ in 0..1_100 {
+            events.extend(pipeline.push_mono(&[0.4]));
+        }
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::UtteranceTimeout)));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::UtteranceReady { .. })));
+        assert!(pipeline.recording_samples().is_none());
     }
 
     #[test]
@@ -283,7 +375,7 @@ mod tests {
         let detector = MockDetector::new(2);
         let pause_calls = detector.pause_calls.clone();
         let resume_calls = detector.resume_calls.clone();
-        let mut pipeline = WakeAudioPipeline::new(detector, format(), 0.05, 1.0);
+        let mut pipeline = WakeAudioPipeline::new(detector, format(1), fast_vad());
         pipeline.pause_detection();
         assert_eq!(*pause_calls.lock().unwrap(), 1);
         assert!(pipeline.push_mono(&[1.0, 1.0]).is_empty());
@@ -292,5 +384,6 @@ mod tests {
         assert!(pipeline.recording_samples().is_none());
         let events = pipeline.push_mono(&[1.0, 1.0]);
         assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], PipelineEvent::Wake(_)));
     }
 }

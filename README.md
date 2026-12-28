@@ -2,42 +2,37 @@
 
 Cross-platform wake-word launcher for Muse using Rustpotter and egui.
 
-## Current status: M1 foundation
+## Current status: M3 hands-free voice pipeline
 
-This checkout contains the initial M1 foundation for the issues
-[#4–#8](https://github.com/NOZY-jp/musePotter/issues/4):
+This checkout builds on the M1 foundation (#4–#8) with the M3 voice
+pipeline (#13–#16, #24, #25):
 
-- **#4** Single Rust package with separate UI, session, audio, wake-word,
-  Muse-launcher, and OS backend modules, plus a three-OS CI workflow.
-- **#5** Default microphone capture using `cpal`, a bounded queue shared by
-  detection and recording, continuous single-stream capture after detection,
-  in-memory pre-roll/utterance buffer, overflow/disconnect handling, and
-  microphone release on stop.
-- **#6** Rustpotter detector that loads a standard model or a personal
-  reference through the same interface, prevents duplicate events for one
-  call, and pauses/resumes around a conversation.
-- **#7** Read-only detection of Muse's
-  `%LOCALAPPDATA%\Packages\Facebook.Muse_*\LocalState\shortcuts.json`
-  (`lanes.quickAccess`) with safe handling of missing, corrupt, unknown,
-  disabled, invalid, and conflicting files; a user-recorded key as the only
-  fallback; and a `hatch://` launch helper. No fixed shortcut is sent and the
-  private named pipe is not used.
-- **#8** Standalone developer check that opens Quick Access once with the
-  detected key, refuses to re-toggle an already-open overlay, aborts on
-  failure, and keeps the normal wake flow from opening Muse (M1 never
-  auto-sends audio).
+- **#13** VAD starts on the post-wake mono stream with 6 s speech-start wait,
+  1.5 s trailing silence, and 60 s maximum; wake phrase is excluded and
+  silence/noise/timeout/cancel never finalize a WAV.
+- **#14** Clipboard-preserving single-file `CF_HDROP` attachment via `Ctrl+V`,
+  separated from `MuseLauncher`; unsafe snapshots, user clipboard conflicts,
+  existing drafts, and unverified targets abort before Enter.
+- **#15** Single-session flow waits for both utterance and Muse readiness,
+  opens/reuses Quick Access, re-verifies, and sends Enter once. Automatic
+  sending is opt-in (`--dev-auto-send`) until real-device verification.
+- **#16** Cancellation/error handling, focus-move and double-send guards,
+  own-attachment cleanup with explicit residual reporting, and plain-language
+  status text.
+- **#24** Muse-running detection (including tray-resident), concurrent
+  `hatch://` launch only when not running, observed readiness with explicit
+  timeout/failure.
+- **#25** Private session temp WAV creation on VAD completion, retention
+  after send, safe cancel/failure cleanup, and dead-process orphan cleanup on
+  next startup.
 
-Groundwork for later milestones is present but not claimed complete:
-private temporary WAV files with cleanup (`#25`), and an architecture that
-keeps capture/launch independent for concurrent readiness (`#24`). Automatic
-sending (`#15`), VAD timing (`#13`), bundled models (`#10`), and settings/tray
-(`#17`) are intentionally not implemented yet.
+See [`docs/m3-voice-pipeline.md`](docs/m3-voice-pipeline.md) for the M3 module
+map, safety decisions, and remaining real-device checks, and
+[`docs/m1-foundation.md`](docs/m1-foundation.md) for the M1 foundation.
 
 **No Whisper or other local speech-to-text engine is bundled.** Waiting audio
-stays in memory only; the app does not persist or transmit it.
-
-See [`docs/m1-foundation.md`](docs/m1-foundation.md) for the module map,
-verification commands, and issue checklist.
+stays in memory only; only a VAD-confirmed utterance becomes a temporary WAV
+that is removed after the session.
 
 ## Build and test
 
@@ -61,6 +56,9 @@ sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev \
 ```bash
 # Open the UI (a wake-word asset can be supplied during development)
 cargo run -- --wakeword path/to/wakeword.rpw
+
+# Verification-only: enable the full attach + Enter flow (default off)
+cargo run -- --wakeword path/to/wakeword.rpw --dev-auto-send
 
 # Show whether Muse's shortcut was found, in plain language
 cargo run -- --check-shortcut

@@ -17,6 +17,7 @@ use crate::wakeword::WakeWordDetector;
 
 use super::pipeline::{PipelineEvent, WakeAudioPipeline};
 use super::queue::{BoundedSampleQueue, PopResult};
+use super::vad::VadConfig;
 use super::AudioFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +34,10 @@ pub enum AudioFault {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
     Wake(crate::wakeword::WakeEvent),
-    UtteranceFull,
+    SpeechStarted,
+    UtteranceReady { samples: Vec<f32>, sample_rate: u32 },
+    NoSpeech,
+    UtteranceTimeout,
     Overflow,
     Fault(AudioFault),
 }
@@ -48,16 +52,14 @@ pub enum CaptureCommand {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureSettings {
-    pub pre_roll_secs: f32,
-    pub max_utterance_secs: f32,
+    pub vad: VadConfig,
     pub queue_seconds: f32,
 }
 
 impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
-            pre_roll_secs: 1.5,
-            max_utterance_secs: 60.0,
+            vad: VadConfig::default(),
             queue_seconds: 5.0,
         }
     }
@@ -235,12 +237,7 @@ fn run_capture_thread(
         return;
     }
 
-    let mut pipeline = WakeAudioPipeline::new(
-        detector,
-        format,
-        settings.pre_roll_secs,
-        settings.max_utterance_secs,
-    );
+    let mut pipeline = WakeAudioPipeline::new(detector, format, settings.vad);
     let mut reported_overflow = 0u64;
 
     loop {
@@ -278,10 +275,19 @@ fn run_capture_thread(
                     reported_overflow = overflow;
                     let _ = events.send(AudioEvent::Overflow);
                 }
-                for event in pipeline.push_mono(&samples) {
+                for event in process_capture_samples(&mut pipeline, &samples) {
                     let outgoing = match event {
                         PipelineEvent::Wake(wake) => AudioEvent::Wake(wake),
-                        PipelineEvent::UtteranceFull => AudioEvent::UtteranceFull,
+                        PipelineEvent::SpeechStarted => AudioEvent::SpeechStarted,
+                        PipelineEvent::UtteranceReady {
+                            samples,
+                            sample_rate,
+                        } => AudioEvent::UtteranceReady {
+                            samples,
+                            sample_rate,
+                        },
+                        PipelineEvent::NoSpeech => AudioEvent::NoSpeech,
+                        PipelineEvent::UtteranceTimeout => AudioEvent::UtteranceTimeout,
                     };
                     let _ = events.send(outgoing);
                 }
@@ -293,6 +299,15 @@ fn run_capture_thread(
             }
         }
     }
+}
+
+fn process_capture_samples<D: crate::wakeword::WakeDetector>(
+    pipeline: &mut WakeAudioPipeline<D>,
+    samples: &[f32],
+) -> Vec<PipelineEvent> {
+    // Capture callbacks deliver interleaved device samples; downmix in one
+    // shared place before detection, recording, and VAD.
+    pipeline.push_interleaved(samples)
 }
 
 fn build_input_stream<T>(
@@ -407,6 +422,54 @@ mod tests {
             classify_backend_message("device busy"),
             AudioFault::Backend(_)
         ));
+    }
+
+    #[test]
+    fn capture_path_downmixes_stereo_into_mono_utterance() {
+        use crate::audio::vad::VadConfig;
+        use crate::wakeword::{WakeDetector, WakeEvent};
+        struct MockDetector;
+        impl WakeDetector for MockDetector {
+            fn frame_len(&self) -> usize {
+                2
+            }
+            fn process_frame(&mut self, frame: &[f32]) -> Option<WakeEvent> {
+                frame.iter().any(|sample| *sample > 0.9).then(|| WakeEvent {
+                    name: "mock".to_string(),
+                    score: 1.0,
+                })
+            }
+            fn pause(&mut self) {}
+            fn resume(&mut self) {}
+        }
+        let mut pipeline = WakeAudioPipeline::new(
+            MockDetector,
+            AudioFormat {
+                sample_rate: 100,
+                channels: 2,
+            },
+            VadConfig {
+                frame_ms: 10,
+                start_timeout_ms: 500,
+                silence_timeout_ms: 20,
+                max_utterance_ms: 1_000,
+                speech_rms_threshold: 0.02,
+                onset_frames: 1,
+            },
+        );
+        let events = process_capture_samples(&mut pipeline, &[0.2, 0.2, 1.0, 1.0]);
+        assert!(matches!(events[0], PipelineEvent::Wake(_)));
+        let events = process_capture_samples(&mut pipeline, &[0.4, 0.6, 0.4, 0.6]);
+        assert!(matches!(events[0], PipelineEvent::SpeechStarted));
+        let events = process_capture_samples(&mut pipeline, &[0.0, 0.0, 0.0, 0.0]);
+        let ready = events
+            .iter()
+            .find_map(|event| match event {
+                PipelineEvent::UtteranceReady { samples, .. } => Some(samples.clone()),
+                _ => None,
+            })
+            .expect("utterance ready");
+        assert_eq!(ready, vec![0.5, 0.5]);
     }
 
     #[test]

@@ -2,11 +2,14 @@
 
 use std::path::PathBuf;
 
+use crate::text;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     RunGui {
         wakeword: Option<PathBuf>,
         dev_mode: bool,
+        dev_auto_send: bool,
     },
     CheckShortcut,
     DevOpenQuickAccess,
@@ -23,6 +26,7 @@ where
     let mut iter = args.into_iter().skip(1).peekable();
     let mut wakeword: Option<PathBuf> = None;
     let mut dev_mode = false;
+    let mut dev_auto_send = false;
     let mut mode: Option<Command> = None;
 
     while let Some(arg) = iter.next() {
@@ -34,30 +38,26 @@ where
             "--dev-open-quick-access" => mode = Some(Command::DevOpenQuickAccess),
             "--launch-muse" => mode = Some(Command::LaunchMuse),
             "--dev" => dev_mode = true,
+            "--dev-auto-send" => dev_auto_send = true,
             "--wakeword" => {
                 let value = iter
                     .next()
-                    .ok_or_else(|| "--wakeword にはファイルの場所が必要です".to_string())?;
+                    .ok_or_else(|| text::cli_missing_wakeword_text().to_string())?;
                 wakeword = Some(PathBuf::from(value.as_ref()));
             }
-            other => return Err(format!("不明なオプションです: {other}")),
+            other => return Err(text::cli_unknown_option_text(other)),
         }
     }
 
-    Ok(mode.unwrap_or(Command::RunGui { wakeword, dev_mode }))
+    Ok(mode.unwrap_or(Command::RunGui {
+        wakeword,
+        dev_mode,
+        dev_auto_send,
+    }))
 }
 
 pub fn help_text() -> &'static str {
-    "Muse Potter\n\n\
-使い方: muse-potter [オプション]\n\n\
-オプション:\n\
-  --wakeword <ファイル>       呼びかけの設定ファイルを読み込んで画面を開きます\n\
-  --dev                      動作確認用のボタンを表示します\n\
-  --check-shortcut           Muse を開くキーを確認します\n\
-  --dev-open-quick-access    Muse の小窓を一度だけ開いて確かめます\n\
-  --launch-muse              Muse を開きます\n\
-  --help                     この説明を表示します\n\
-  --version                  版を表示します\n"
+    text::help_text()
 }
 
 #[cfg(test)]
@@ -71,6 +71,7 @@ mod tests {
             Command::RunGui {
                 wakeword: None,
                 dev_mode: false,
+                dev_auto_send: false,
             }
         );
         assert_eq!(
@@ -78,6 +79,15 @@ mod tests {
             Command::RunGui {
                 wakeword: Some(PathBuf::from("hey.rpw")),
                 dev_mode: true,
+                dev_auto_send: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["muse-potter", "--dev-auto-send"]).unwrap(),
+            Command::RunGui {
+                wakeword: None,
+                dev_mode: false,
+                dev_auto_send: true,
             }
         );
         assert_eq!(

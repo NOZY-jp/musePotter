@@ -1,9 +1,10 @@
-//! Foundation for private temporary WAV files.
+//! Private temporary WAV files for one utterance.
 //!
-//! This module creates session-specific WAV files in a per-user temp directory
-//! and can discard them explicitly or clean up stale files from earlier runs.
-//! It never persists waiting audio; callers only create a file after a wake
-//! event and decide when it is safe to remove it.
+//! Files are created only when an utterance has been confirmed by VAD, in a
+//! per-user temp directory with a session-specific name. The owner decides
+//! when Muse has finished reading them; discarding never touches any other
+//! file. Startup cleanup removes only this app's orphaned files (dead process
+//! or older than the configured age), never unrelated files.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter};
@@ -18,12 +19,7 @@ pub struct TempRecordingStore {
 
 impl TempRecordingStore {
     pub fn new(base_dir: PathBuf) -> io::Result<Self> {
-        fs::create_dir_all(&base_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&base_dir)?;
         Ok(Self { base_dir })
     }
 
@@ -31,16 +27,30 @@ impl TempRecordingStore {
         Self::new(std::env::temp_dir().join("muse-potter"))
     }
 
+    /// Constructs the standard store; directory creation is retried when a
+    /// file is created or cleanup runs so a transient problem is reported at
+    /// the point of recording rather than blocking app startup.
+    pub fn system_path() -> Self {
+        Self {
+            base_dir: std::env::temp_dir().join("muse-potter"),
+        }
+    }
+
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
 
     pub fn create(&self, session_id: u64) -> io::Result<TempRecording> {
+        self.create_with_rate(session_id, 16_000)
+    }
+
+    pub fn create_with_rate(&self, session_id: u64, sample_rate: u32) -> io::Result<TempRecording> {
+        ensure_private_dir(&self.base_dir)?;
         let file_name = format!("{}{}-{}.wav", FILE_PREFIX, std::process::id(), session_id);
         let path = self.base_dir.join(file_name);
         let spec = hound::WavSpec {
             channels: 1,
-            sample_rate: 16_000,
+            sample_rate: sample_rate.max(1),
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
@@ -53,12 +63,52 @@ impl TempRecordingStore {
         })
     }
 
-    /// Removes only files this app created for other processes/runs. Active
-    /// files of the current process and all unrelated files are left alone.
+    /// Removes a single file previously created by this store. Paths outside
+    /// the store's own naming scheme are refused.
+    pub fn remove_owned(&self, path: &Path) -> io::Result<()> {
+        let Some(parent) = path.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file is outside the temporary recording store",
+            ));
+        };
+        if parent != self.base_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file is outside the temporary recording store",
+            ));
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid temporary recording name",
+            ));
+        };
+        if !name.starts_with(FILE_PREFIX) || !name.ends_with(".wav") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a temporary recording file",
+            ));
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Removes only files this app created for other processes/runs. Files
+    /// from dead processes are removed immediately (next-startup recovery);
+    /// files from live processes are left alone until `max_age` elapses.
     pub fn cleanup_stale(&self, max_age: Duration) -> io::Result<usize> {
+        let entries = match fs::read_dir(&self.base_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
         let current_pid_prefix = format!("{}{}-", FILE_PREFIX, std::process::id());
         let mut removed = 0usize;
-        for entry in fs::read_dir(&self.base_dir)? {
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -75,18 +125,78 @@ impl TempRecordingStore {
             if !metadata.is_file() {
                 continue;
             }
-            let is_old = match metadata.modified() {
-                Ok(modified) => SystemTime::now()
-                    .duration_since(modified)
-                    .map(|age| age >= max_age)
-                    .unwrap_or(true),
-                Err(_) => true,
-            };
-            if is_old && fs::remove_file(entry.path()).is_ok() {
+            let alive = parse_pid(&name).map(pid_is_alive).unwrap_or(false);
+            if alive {
+                let is_old = match metadata.modified() {
+                    Ok(modified) => SystemTime::now()
+                        .duration_since(modified)
+                        .map(|age| age >= max_age)
+                        .unwrap_or(true),
+                    Err(_) => true,
+                };
+                if !is_old {
+                    continue;
+                }
+            }
+            if fs::remove_file(entry.path()).is_ok() {
                 removed += 1;
             }
         }
         Ok(removed)
+    }
+}
+
+fn ensure_private_dir(base_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(base_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn parse_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(FILE_PREFIX)?;
+    let pid = rest.split('-').next()?;
+    pid.parse().ok()
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: OpenProcess only queries a process handle; no pointers are
+        // dereferenced and a non-null handle is closed immediately.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                false
+            } else {
+                CloseHandle(handle);
+                true
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        pid != 0 && Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        true
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -116,13 +226,20 @@ impl TempRecording {
 
     /// Finalizes the WAV and keeps it for the caller (for example until Muse
     /// has finished reading it).
-    pub fn finish(mut self) -> io::Result<PathBuf> {
+    pub fn finish_owned(mut self) -> io::Result<TempAudioFile> {
         if let Some(writer) = self.writer.take() {
-            writer
-                .finalize()
-                .map_err(|err| io::Error::other(err.to_string()))?;
+            if let Err(error) = writer.finalize() {
+                let _ = fs::remove_file(&self.path);
+                return Err(io::Error::other(error.to_string()));
+            }
         }
-        Ok(self.path.clone())
+        Ok(TempAudioFile {
+            path: self.path.clone(),
+        })
+    }
+
+    pub fn finish(self) -> io::Result<PathBuf> {
+        self.finish_owned().map(|file| file.path)
     }
 
     /// Discards only this session's file.
@@ -133,6 +250,22 @@ impl TempRecording {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
         }
+    }
+}
+
+/// A finalized temporary WAV owned by a single session. It stays on disk
+/// until the owner explicitly removes it after Muse has finished reading it.
+pub struct TempAudioFile {
+    path: PathBuf,
+}
+
+impl TempAudioFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
     }
 }
 
@@ -154,34 +287,53 @@ mod tests {
     }
 
     #[test]
-    fn finishes_wav_for_later_deletion() {
+    fn finishes_wav_for_later_deletion_with_source_rate() {
         let dir = tempdir().unwrap();
         let store = TempRecordingStore::new(dir.path().to_path_buf()).unwrap();
-        let mut recording = store.create(9).unwrap();
+        let mut recording = store.create_with_rate(9, 48_000).unwrap();
         recording.write_samples(&[0.25, -0.25]).unwrap();
-        let path = recording.finish().unwrap();
+        let file = recording.finish_owned().unwrap();
+        let path = file.path().to_path_buf();
         assert!(path.exists());
         let reader = hound::WavReader::open(&path).unwrap();
-        assert_eq!(reader.spec().sample_rate, 16_000);
+        assert_eq!(reader.spec().sample_rate, 48_000);
         assert_eq!(reader.spec().channels, 1);
-        fs::remove_file(path).unwrap();
+        store.remove_owned(&path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
-    fn cleanup_removes_only_stale_app_files() {
+    fn remove_owned_refuses_unrelated_or_outside_paths() {
+        let dir = tempdir().unwrap();
+        let store = TempRecordingStore::new(dir.path().join("private")).unwrap();
+        let unrelated = dir.path().join("musepotter-1-1.wav");
+        fs::write(&unrelated, b"keep").unwrap();
+        assert!(store.remove_owned(&unrelated).is_err());
+        assert!(unrelated.exists());
+
+        let inside_other = dir.path().join("private").join("important.wav");
+        fs::write(&inside_other, b"keep").unwrap();
+        assert!(store.remove_owned(&inside_other).is_err());
+        assert!(inside_other.exists());
+    }
+
+    #[test]
+    fn cleanup_removes_only_orphaned_app_files() {
         let dir = tempdir().unwrap();
         let store = TempRecordingStore::new(dir.path().to_path_buf()).unwrap();
         let active = store.create(1).unwrap();
         let active_path = active.path().to_path_buf();
 
-        let orphan = dir.path().join("musepotter-999999-1.wav");
+        // A PID that cannot exist (and is not this process) is treated as an
+        // abandoned run and removed even with a long max_age.
+        let orphan = dir.path().join("musepotter-4294967295-1.wav");
         let unrelated = dir.path().join("important.wav");
         let notes = dir.path().join("notes.txt");
         fs::write(&orphan, b"old").unwrap();
         fs::write(&unrelated, b"keep").unwrap();
         fs::write(&notes, b"keep").unwrap();
 
-        let removed = store.cleanup_stale(Duration::ZERO).unwrap();
+        let removed = store.cleanup_stale(Duration::from_secs(3600)).unwrap();
         assert_eq!(removed, 1);
         assert!(!orphan.exists());
         assert!(active_path.exists());

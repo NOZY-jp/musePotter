@@ -20,6 +20,8 @@ pub enum LaunchError {
     KeySend(String),
     #[error("could not open Muse: {0}")]
     UriOpen(String),
+    #[error("could not check whether Muse is running")]
+    PresenceUnavailable,
     #[error("not supported on this platform: {0}")]
     UnsupportedPlatform(&'static str),
 }

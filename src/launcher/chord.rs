@@ -124,10 +124,9 @@ impl KeyChord {
             for (word, kind) in MODIFIER_WORDS {
                 if lower.starts_with(word) {
                     let after = &rest[word.len()..];
-                    let boundary = after
-                        .chars()
-                        .next()
-                        .map_or(true, |c| c.is_ascii_uppercase() || is_separator(c));
+                    let boundary = after.chars().next().map_or(true, |c| {
+                        c.is_ascii_uppercase() || c.is_ascii_digit() || is_separator(c)
+                    });
                     if boundary {
                         matched = Some((word.len(), *kind));
                         break;
@@ -311,6 +310,20 @@ mod tests {
 
         let chord = KeyChord::parse("ctrl+F12").unwrap();
         assert_eq!(chord.key, Key::F(12));
+    }
+
+    #[test]
+    fn parses_modifier_followed_by_digit() {
+        for (raw, ctrl, alt, shift, digit) in [
+            ("ctrlAlt1", true, true, false, '1'),
+            ("ctrlShift2", true, false, true, '2'),
+        ] {
+            let chord = KeyChord::parse(raw).unwrap();
+            assert_eq!(chord.modifiers.ctrl, ctrl, "{raw}");
+            assert_eq!(chord.modifiers.alt, alt, "{raw}");
+            assert_eq!(chord.modifiers.shift, shift, "{raw}");
+            assert_eq!(chord.key, Key::Digit(digit), "{raw}");
+        }
     }
 
     #[test]

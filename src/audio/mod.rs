@@ -3,12 +3,14 @@
 pub mod capture;
 pub mod pipeline;
 pub mod queue;
+pub mod vad;
 
 pub use capture::{
     default_input_format, AudioCapture, AudioEvent, AudioFault, CaptureCommand, CaptureSettings,
 };
 pub use pipeline::{PipelineEvent, UtteranceRecorder, WakeAudioPipeline};
 pub use queue::{BoundedSampleQueue, PopResult};
+pub use vad::{VadConfig, VadEvent, VoiceActivityDetector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormat {

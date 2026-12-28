@@ -21,6 +21,7 @@ pub enum WakeOutcome {
 pub struct SessionController {
     state: SessionState,
     accepted_wake_events: u64,
+    auto_send_enabled: bool,
 }
 
 impl Default for SessionController {
@@ -31,9 +32,16 @@ impl Default for SessionController {
 
 impl SessionController {
     pub fn new() -> Self {
+        Self::with_auto_send(false)
+    }
+
+    /// Construction with an explicit sending policy. The default is off until
+    /// #16 verification enables the developer flow.
+    pub fn with_auto_send(auto_send_enabled: bool) -> Self {
         Self {
             state: SessionState::Waiting,
             accepted_wake_events: 0,
+            auto_send_enabled,
         }
     }
 
@@ -49,10 +57,10 @@ impl SessionController {
         self.accepted_wake_events
     }
 
-    /// M1 never enables automatic sending; a later milestone gates it behind
-    /// the attachment/sending verification.
+    /// Automatic sending stays off unless explicitly enabled for verified
+    /// flows; wake sessions without that opt-in never open or send.
     pub fn auto_send_enabled(&self) -> bool {
-        false
+        self.auto_send_enabled
     }
 
     pub fn on_wake_detected(&mut self) -> WakeOutcome {
