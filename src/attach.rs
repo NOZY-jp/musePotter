@@ -851,19 +851,24 @@ pub fn evaluate_probe(
             continue;
         }
         let texts = [element.name.as_str(), element.automation_id.as_str()];
-        let mentions_expected = expected.as_ref().is_some_and(|filename| {
+        // Check exact-token presence and other attachment signals independently
+        // so mixed labels such as `our.wav notes.pdf` cannot skip validation.
+        let mentions_expected = expected.as_deref().is_some_and(|filename| {
             texts
                 .iter()
-                .any(|text| text.to_lowercase().contains(filename))
+                .any(|text| text_contains_exact_file_name(text, filename))
         });
+        let has_other_file = texts
+            .iter()
+            .any(|text| text_has_other_file_name(text, expected.as_deref()));
+        let has_generic_remove = texts.iter().any(|text| is_generic_remove_label(text));
         if mentions_expected {
             expected_mentions += 1;
-            continue;
         }
-        if texts.iter().any(|text| looks_like_file_name(text)) {
+        if has_other_file {
             other_file_like += 1;
         }
-        if texts.iter().any(|text| is_generic_remove_label(text)) {
+        if has_generic_remove {
             generic_remove += 1;
         }
     }
@@ -907,56 +912,71 @@ fn is_generic_remove_label(text: &str) -> bool {
     )
 }
 
-/// Detects attachment-like file names in accessible labels. Only known file
-/// extensions count so version strings such as `7.19.0.0` do not trip the
-/// probe, while attachments with localized names still fail closed.
-fn looks_like_file_name(text: &str) -> bool {
+/// Detects attachment-like file names in accessible labels. Tokens are split
+/// with Unicode-aware `str::split`, so multibyte delimiters never slice inside
+/// a character. Only known extensions count, which avoids version strings such
+/// as `7.19.0.0`, while numeric recording stems such as `1.wav` still count.
+fn text_contains_exact_file_name(text: &str, expected_lower: &str) -> bool {
+    file_tokens(text).any(|token| token.trim_end_matches('.').to_lowercase() == expected_lower)
+}
+
+fn text_has_other_file_name(text: &str, expected_lower: Option<&str>) -> bool {
+    file_tokens(text).any(|token| {
+        let token = token.trim_end_matches('.');
+        if token.is_empty() {
+            return false;
+        }
+        let lower = token.to_lowercase();
+        if expected_lower == Some(lower.as_str()) {
+            return false;
+        }
+        token_looks_like_file_name(&lower)
+    })
+}
+
+fn file_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '"'
+                    | '\''
+                    | '<'
+                    | '>'
+                    | '|'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '、'
+                    | '。'
+                    | '/'
+                    | '\\'
+            )
+    })
+    .filter(|token| !token.is_empty())
+}
+
+fn token_looks_like_file_name(lower: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         "wav", "mp3", "m4a", "ogg", "flac", "aac", "opus", "wma", "mp4", "mov", "webm", "mkv",
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "svg", "pdf", "txt", "md", "rtf",
         "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "zip", "gz", "tar", "7z",
     ];
-    let lower = text.to_lowercase();
-    for extension in EXTENSIONS {
-        let needle = format!(".{extension}");
-        let mut offset = 0usize;
-        while let Some(relative) = lower[offset..].find(&needle) {
-            let start = offset + relative;
-            let end = start + needle.len();
-            let after_ok = lower[end..]
-                .chars()
-                .next()
-                .map_or(true, |ch| !ch.is_ascii_alphanumeric());
-            if after_ok {
-                let stem_start = lower[..start]
-                    .rfind(|ch: char| {
-                        ch.is_whitespace()
-                            || matches!(
-                                ch,
-                                '(' | '['
-                                    | '{'
-                                    | '「'
-                                    | '『'
-                                    | '"'
-                                    | '\''
-                                    | '<'
-                                    | '|'
-                                    | ','
-                                    | ';'
-                                    | ':'
-                            )
-                    })
-                    .map(|index| index + 1)
-                    .unwrap_or(0);
-                let stem = &lower[stem_start..start];
-                if stem.chars().any(|ch| ch.is_alphabetic()) {
-                    return true;
-                }
-            }
-            offset = start + 1;
-        }
-    }
-    false
+    let Some(dot) = lower.rfind('.') else {
+        return false;
+    };
+    let stem = &lower[..dot];
+    let extension = &lower[dot + 1..];
+    !stem.is_empty() && EXTENSIONS.contains(&extension)
 }
 
 #[derive(Debug, Default)]
@@ -1797,6 +1817,75 @@ mod tests {
                 Some(Path::new("/"))
             ),
             TargetInspection::Unknown
+        );
+    }
+
+    #[test]
+    fn probe_handles_multibyte_delimiters_and_numeric_file_stems() {
+        for label in [
+            "「notes.pdf」",
+            "『notes.pdf』",
+            "\u{3000}notes.pdf",
+            "追加「notes.pdf」を削除",
+            "20261228_120000.wav",
+            "123456789.wav",
+            "1.wav",
+        ] {
+            assert_eq!(
+                evaluate_probe(
+                    &observation(vec![
+                        empty_focused_input(),
+                        probe_element(ProbeControl::Text, label)
+                    ]),
+                    None
+                ),
+                TargetInspection::HasExistingContent,
+                "{label}"
+            );
+        }
+        // A version string is still not a file attachment.
+        assert_eq!(
+            evaluate_probe(
+                &observation(vec![
+                    empty_focused_input(),
+                    probe_element(ProbeControl::Text, "Muse 7.19.0.0")
+                ]),
+                None
+            ),
+            TargetInspection::ReadyEmpty
+        );
+    }
+
+    #[test]
+    fn probe_rejects_partial_or_mixed_file_matches_after_paste() {
+        let wav = Path::new("musepotter-42-1.wav");
+        for label in [
+            "musepotter-42-1.wav notes.pdf",
+            "old-musepotter-42-1.wav",
+            "notesmusepotter-42-1.wav",
+        ] {
+            assert_eq!(
+                evaluate_probe(
+                    &observation(vec![
+                        empty_focused_input(),
+                        probe_element(ProbeControl::Text, label)
+                    ]),
+                    Some(wav)
+                ),
+                TargetInspection::HasExistingContent,
+                "{label}"
+            );
+        }
+        // Exact token matching still accepts filename punctuation around it.
+        assert_eq!(
+            evaluate_probe(
+                &observation(vec![
+                    empty_focused_input(),
+                    probe_element(ProbeControl::Text, "「musepotter-42-1.wav」")
+                ]),
+                Some(wav)
+            ),
+            TargetInspection::ReadyOurAttachment
         );
     }
 }
