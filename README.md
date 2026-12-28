@@ -19,6 +19,13 @@ and personal wake-word registration (#11, #12, #17, #18):
 - **#18** Plain-language recovery states for microphone permission/absence,
   Muse launch/attach failures, and uncertain sends, plus an automatic
   shortcut re-capture fallback only when auto-detection fails.
+- **Windows probe and tray status** The Windows `SystemTargetProbe` now uses
+  UI Automation to verify Muse Quick Access's input box is focused, empty,
+  and has no existing attachment before pasting, and verifies our WAV after
+  paste before Enter; anything ambiguous or unreadable fails closed. The
+  Windows tray icon reflects the current state (microphone mark, pause mark,
+  orange `!` attention badge, red `×` error badge) instead of using a generic
+  system icon.
 
 The rest of this section describes the earlier M3 pipeline:
 
@@ -43,6 +50,8 @@ The rest of this section describes the earlier M3 pipeline:
 
 See [`docs/m4-mvp-ui-wakeword.md`](docs/m4-mvp-ui-wakeword.md) for the M4
 module map, UI/settings behavior, and remaining device checks,
+[`docs/windows-real-machine-verification.md`](docs/windows-real-machine-verification.md)
+for the step-by-step real Windows verification guide (#19/#20),
 [`docs/ui-muse-reference.md`](docs/ui-muse-reference.md) for the Muse visual
 reference, [`docs/m3-voice-pipeline.md`](docs/m3-voice-pipeline.md) for the M3
 pipeline, and [`docs/m1-foundation.md`](docs/m1-foundation.md) for the M1
@@ -90,6 +99,29 @@ cargo run -- --launch-muse
 # Show the developer confirmation button in the UI
 cargo run -- --dev
 ```
+
+## Windows real-machine verification (#19 / #20)
+
+Before calling the Windows MVP verified, follow the beginner-friendly
+checklist in [`docs/windows-real-machine-verification.md`](docs/windows-real-machine-verification.md).
+It covers the clean start, both wake-word choices, Muse already running and
+Muse closed, WAV-only sending and reply in Quick Access, tray/pause behavior,
+detection and false-wake counts, latency, temporary WAV cleanup, clipboard
+preservation, failure/fail-closed states, uninstall steps, and license notes.
+
+Key expectations while testing:
+
+- Automatic sending is opt-in. Turn on `話し終わったら自動で送る` in Settings
+  or run with `--dev-auto-send` for the full send checks; the default is not
+  hands-free.
+- The app only sends a WAV through Quick Access (`Ctrl+V` then one Enter).
+  If Muse's UI cannot be read or is ambiguous, it stops and asks you to
+  finish manually; record that as a manual step.
+- The standard `Hey Muse` model (#10) is not bundled yet. Use
+  `--wakeword <file.rpw>` (or `hey-muse.rpw` in `%APPDATA%\musePotter`), or
+  test the personal wake-word path by recording your own call sign.
+- Tested Muse version: record `Get-AppxPackage Facebook.Muse` before testing.
+  The current verification baseline is `7.19.0.0`.
 
 ## User-facing language
 

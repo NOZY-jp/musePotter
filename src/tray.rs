@@ -52,6 +52,249 @@ pub enum TrayBadge {
     Error,
 }
 
+impl TrayBadge {
+    pub fn rgba(self) -> Option<[u8; 4]> {
+        match self {
+            TrayBadge::None => None,
+            TrayBadge::NeedsAttention => Some([0xE0, 0x78, 0x00, 0xFF]),
+            TrayBadge::Error => Some([0xD3, 0x1A, 0x38, 0xFF]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconMark {
+    Microphone,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayIconStyle {
+    pub mark: TrayIconMark,
+    pub badge: TrayBadge,
+    pub base: [u8; 4],
+}
+
+impl TrayStatus {
+    /// Status-to-icon mapping shared by all targets and checked by tests.
+    pub fn icon_style(self) -> TrayIconStyle {
+        let (mark, base) = match self {
+            TrayStatus::Paused => (TrayIconMark::Paused, [0xCE, 0xCE, 0xCF, 0xFF]),
+            TrayStatus::Error => (TrayIconMark::Microphone, [0xCE, 0xCE, 0xCF, 0x99]),
+            _ => (TrayIconMark::Microphone, [0xFF, 0xFF, 0xFF, 0xFF]),
+        };
+        TrayIconStyle {
+            mark,
+            badge: self.badge(),
+            base,
+        }
+    }
+}
+
+pub const TRAY_ICON_SIZE: usize = 32;
+
+/// Pure RGBA icon rasterizer for the Windows tray icon. The returned buffer is
+/// top-down straight-alpha RGBA (`TRAY_ICON_SIZE` square).
+pub fn render_tray_icon(status: TrayStatus) -> Vec<u8> {
+    const SUPERSAMPLE: usize = 4;
+    const EDGE: [f32; 4] = [0.20, 0.20, 0.21, 1.0];
+    const SURFACE: [f32; 4] = [0.19, 0.20, 0.20, 1.0];
+    const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+    let mut canvas = IconCanvas::new(TRAY_ICON_SIZE * SUPERSAMPLE);
+    let style = status.icon_style();
+    canvas.circle(15.0, 15.0, 12.7, EDGE);
+    canvas.circle(15.0, 15.0, 11.9, SURFACE);
+    let base = rgba_to_f(style.base);
+    match style.mark {
+        TrayIconMark::Microphone => {
+            canvas.rounded_rect(
+                RoundedRect {
+                    cx: 15.0,
+                    cy: 14.2,
+                    half_w: 2.7,
+                    half_h: 4.8,
+                    radius: 2.7,
+                },
+                Some(1.7),
+                base,
+            );
+            canvas.segment([(15.0, 19.4), (15.0, 22.4)], 1.7, base);
+            canvas.segment([(11.8, 22.4), (18.2, 22.4)], 1.7, base);
+        }
+        TrayIconMark::Paused => {
+            for cx in [12.9, 17.1] {
+                canvas.rounded_rect(
+                    RoundedRect {
+                        cx,
+                        cy: 15.0,
+                        half_w: 1.5,
+                        half_h: 5.2,
+                        radius: 1.3,
+                    },
+                    None,
+                    base,
+                );
+            }
+        }
+    }
+
+    if let Some(badge_rgba) = style.badge.rgba() {
+        canvas.circle(24.3, 24.3, 6.6, EDGE);
+        canvas.circle(24.3, 24.3, 5.7, rgba_to_f(badge_rgba));
+        match style.badge {
+            TrayBadge::NeedsAttention => {
+                canvas.rounded_rect(
+                    RoundedRect {
+                        cx: 24.3,
+                        cy: 22.5,
+                        half_w: 0.9,
+                        half_h: 2.4,
+                        radius: 0.9,
+                    },
+                    None,
+                    WHITE,
+                );
+                canvas.circle(24.3, 27.0, 1.15, WHITE);
+            }
+            TrayBadge::Error => {
+                canvas.segment([(21.9, 21.9), (26.7, 26.7)], 1.8, WHITE);
+                canvas.segment([(26.7, 21.9), (21.9, 26.7)], 1.8, WHITE);
+            }
+            TrayBadge::None => {}
+        }
+    }
+    canvas.downsample(TRAY_ICON_SIZE)
+}
+
+#[derive(Clone, Copy)]
+struct RoundedRect {
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+}
+
+struct IconCanvas {
+    size: usize,
+    /// Premultiplied RGBA samples.
+    pixels: Vec<[f32; 4]>,
+}
+
+impl IconCanvas {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            pixels: vec![[0.0; 4]; size * size],
+        }
+    }
+
+    fn paint<F: Fn(f32, f32) -> bool>(&mut self, color: [f32; 4], inside: F) {
+        let alpha = color[3].clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        let one_minus = 1.0 - alpha;
+        for y in 0..self.size {
+            let ly = (y as f32 + 0.5) / self.size as f32 * TRAY_ICON_SIZE as f32;
+            for x in 0..self.size {
+                let lx = (x as f32 + 0.5) / self.size as f32 * TRAY_ICON_SIZE as f32;
+                if !inside(lx, ly) {
+                    continue;
+                }
+                let index = y * self.size + x;
+                let dst = self.pixels[index];
+                self.pixels[index] = [
+                    color[0] * alpha + dst[0] * one_minus,
+                    color[1] * alpha + dst[1] * one_minus,
+                    color[2] * alpha + dst[2] * one_minus,
+                    alpha + dst[3] * one_minus,
+                ];
+            }
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4]) {
+        self.paint(color, |x, y| {
+            let dx = x - cx;
+            let dy = y - cy;
+            dx * dx + dy * dy <= radius * radius
+        });
+    }
+
+    fn rounded_rect(&mut self, rect: RoundedRect, stroke: Option<f32>, color: [f32; 4]) {
+        self.paint(color, |x, y| {
+            let qx = (x - rect.cx).abs() - (rect.half_w - rect.radius).max(0.0);
+            let qy = (y - rect.cy).abs() - (rect.half_h - rect.radius).max(0.0);
+            let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+            let sdf = outside + qx.max(qy).min(0.0) - rect.radius;
+            match stroke {
+                Some(width) => sdf.abs() <= width * 0.5,
+                None => sdf <= 0.0,
+            }
+        });
+    }
+
+    fn segment(&mut self, points: [(f32, f32); 2], width: f32, color: [f32; 4]) {
+        let [(x1, y1), (x2, y2)] = points;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let length_sq = dx * dx + dy * dy;
+        let radius_sq = (width * 0.5) * (width * 0.5);
+        self.paint(color, |x, y| {
+            let px = x - x1;
+            let py = y - y1;
+            let t = if length_sq <= f32::EPSILON {
+                0.0
+            } else {
+                ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0)
+            };
+            let qx = px - t * dx;
+            let qy = py - t * dy;
+            qx * qx + qy * qy <= radius_sq
+        });
+    }
+
+    fn downsample(&self, out_size: usize) -> Vec<u8> {
+        let scale = (self.size / out_size).max(1);
+        let area = (scale * scale) as f32;
+        let mut out = vec![0u8; out_size * out_size * 4];
+        for oy in 0..out_size {
+            for ox in 0..out_size {
+                let mut sum = [0.0f32; 4];
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let pixel = self.pixels[(oy * scale + sy) * self.size + ox * scale + sx];
+                        for (total, channel) in sum.iter_mut().zip(pixel) {
+                            *total += channel;
+                        }
+                    }
+                }
+                let alpha = (sum[3] / area).clamp(0.0, 1.0);
+                if alpha <= 0.0001 {
+                    continue;
+                }
+                let index = (oy * out_size + ox) * 4;
+                out[index] = ((sum[0] / area / alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[index + 1] = ((sum[1] / area / alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[index + 2] = ((sum[2] / area / alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[index + 3] = (alpha * 255.0).round() as u8;
+            }
+        }
+        out
+    }
+}
+
+fn rgba_to_f(color: [u8; 4]) -> [f32; 4] {
+    [
+        color[0] as f32 / 255.0,
+        color[1] as f32 / 255.0,
+        color[2] as f32 / 255.0,
+        color[3] as f32 / 255.0,
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
     OpenWindow,
@@ -141,7 +384,7 @@ impl TrayModel {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{TrayMenuAction, TrayModel};
+    use super::{render_tray_icon, TrayMenuAction, TrayModel, TrayStatus, TRAY_ICON_SIZE};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -149,17 +392,22 @@ mod platform {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+        WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const ICON_ID: u32 = 1;
@@ -171,6 +419,7 @@ mod platform {
         model: Arc<Mutex<TrayModel>>,
         actions: Sender<TrayMenuAction>,
         hwnd: Arc<AtomicIsize>,
+        icon: Arc<AtomicIsize>,
     }
 
     static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -188,10 +437,12 @@ mod platform {
             let (action_tx, action_rx) = mpsc::channel();
             let model = Arc::new(Mutex::new(TrayModel::new()));
             let hwnd = Arc::new(AtomicIsize::new(0));
+            let icon = Arc::new(AtomicIsize::new(0));
             let _ = SHARED.set(Shared {
                 model: model.clone(),
                 actions: action_tx,
                 hwnd: hwnd.clone(),
+                icon,
             });
             let (ready_tx, ready_rx) = mpsc::channel::<bool>();
             let thread = thread::Builder::new()
@@ -322,34 +573,138 @@ mod platform {
         }
     }
 
-    unsafe fn add_icon(hwnd: HWND) -> bool {
-        let model = SHARED
+    fn current_status() -> TrayStatus {
+        SHARED
             .get()
-            .and_then(|shared| shared.model.lock().ok().map(|model| model.clone()))
-            .unwrap_or_default();
+            .and_then(|shared| shared.model.lock().ok().map(|model| model.status()))
+            .unwrap_or(TrayStatus::Waiting)
+    }
+
+    unsafe fn create_tray_icon(status: TrayStatus) -> HICON {
+        let pixels = render_tray_icon(status);
+        let header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: TRAY_ICON_SIZE as i32,
+                biHeight: -(TRAY_ICON_SIZE as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: std::mem::zeroed(),
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(
+            std::ptr::null_mut(),
+            &header,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if color.is_null() || bits.is_null() {
+            return std::ptr::null_mut();
+        }
+        let destination = bits as *mut u8;
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let alpha = pixel[3] as u32;
+            let offset = index * 4;
+            *destination.add(offset) = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
+            *destination.add(offset + 1) = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
+            *destination.add(offset + 2) = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
+            *destination.add(offset + 3) = pixel[3];
+        }
+        let mask = CreateBitmap(
+            TRAY_ICON_SIZE as i32,
+            TRAY_ICON_SIZE as i32,
+            1,
+            1,
+            std::ptr::null(),
+        );
+        if mask.is_null() {
+            DeleteObject(color);
+            return std::ptr::null_mut();
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask);
+        DeleteObject(color);
+        icon
+    }
+
+    unsafe fn add_icon(hwnd: HWND) -> bool {
+        let status = current_status();
+        let icon = create_tray_icon(status);
         let mut data: NOTIFYICONDATAW = std::mem::zeroed();
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = ICON_ID;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = CALLBACK_MESSAGE;
-        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-        write_wide(&mut data.szTip, &model.status().title());
-        Shell_NotifyIconW(NIM_ADD, &data) != 0
+        data.hIcon = if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            if let Some(shared) = SHARED.get() {
+                let previous = shared.icon.swap(icon as isize, Ordering::SeqCst);
+                if previous != 0 {
+                    DestroyIcon(previous as HICON);
+                }
+            }
+            icon
+        };
+        write_wide(&mut data.szTip, &status.title());
+        let ok = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+        if !ok {
+            if let Some(shared) = SHARED.get() {
+                let stored = shared.icon.swap(0, Ordering::SeqCst);
+                if stored != 0 {
+                    DestroyIcon(stored as HICON);
+                }
+            }
+        }
+        ok
     }
 
-    unsafe fn update_tooltip(hwnd: HWND) {
-        let title = SHARED
-            .get()
-            .and_then(|shared| shared.model.lock().ok().map(|model| model.status().title()))
-            .unwrap_or_default();
+    unsafe fn update_icon_and_tooltip(hwnd: HWND) {
+        let status = current_status();
+        let title = status.title();
+        let icon = create_tray_icon(status);
         let mut data: NOTIFYICONDATAW = std::mem::zeroed();
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = ICON_ID;
         data.uFlags = NIF_TIP;
+        if !icon.is_null() {
+            data.uFlags |= NIF_ICON;
+            data.hIcon = icon;
+        }
         write_wide(&mut data.szTip, &title);
-        Shell_NotifyIconW(NIM_MODIFY, &data);
+        let updated = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
+        if !icon.is_null() {
+            if updated {
+                if let Some(shared) = SHARED.get() {
+                    let previous = shared.icon.swap(icon as isize, Ordering::SeqCst);
+                    if previous != 0 && previous != icon as isize {
+                        DestroyIcon(previous as HICON);
+                    }
+                } else {
+                    DestroyIcon(icon);
+                }
+            } else {
+                DestroyIcon(icon);
+            }
+        }
     }
 
     unsafe fn write_wide(buffer: &mut [u16], text: &str) {
@@ -432,7 +787,7 @@ mod platform {
                 0
             }
             UPDATE_MESSAGE => {
-                update_tooltip(hwnd);
+                update_icon_and_tooltip(hwnd);
                 0
             }
             QUIT_MESSAGE => {
@@ -445,6 +800,12 @@ mod platform {
                 data.hWnd = hwnd;
                 data.uID = ICON_ID;
                 Shell_NotifyIconW(NIM_DELETE, &data);
+                if let Some(shared) = SHARED.get() {
+                    let icon = shared.icon.swap(0, Ordering::SeqCst);
+                    if icon != 0 {
+                        DestroyIcon(icon as HICON);
+                    }
+                }
                 PostQuitMessage(0);
                 0
             }
@@ -513,5 +874,58 @@ mod tests {
         assert!(TrayStatus::Error
             .title()
             .contains(text::tray_status_text(TrayStatus::Error)));
+    }
+
+    #[test]
+    fn tray_icon_style_reflects_pause_and_badges() {
+        let waiting = TrayStatus::Waiting.icon_style();
+        assert_eq!(waiting.mark, TrayIconMark::Microphone);
+        assert_eq!(waiting.badge, TrayBadge::None);
+        assert_eq!(waiting.base, [0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let paused = TrayStatus::Paused.icon_style();
+        assert_eq!(paused.mark, TrayIconMark::Paused);
+        assert_eq!(paused.base, [0xCE, 0xCE, 0xCF, 0xFF]);
+
+        let attention = TrayStatus::NeedsAttention.icon_style();
+        assert_eq!(attention.badge, TrayBadge::NeedsAttention);
+        assert_eq!(attention.badge.rgba(), Some([0xE0, 0x78, 0x00, 0xFF]));
+
+        let error = TrayStatus::Error.icon_style();
+        assert_eq!(error.badge, TrayBadge::Error);
+        assert_eq!(error.badge.rgba(), Some([0xD3, 0x1A, 0x38, 0xFF]));
+        assert!(error.base[3] < 0xFF, "error state dims the base mark");
+        assert_eq!(TrayStatus::Recording.icon_style().badge, TrayBadge::None);
+        assert_eq!(TrayStatus::Sending.icon_style().badge, TrayBadge::None);
+    }
+
+    fn contains_opaque_rgb(pixels: &[u8], rgb: [u8; 3]) -> bool {
+        pixels
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] == 0xFF && pixel[..3] == rgb)
+    }
+
+    #[test]
+    fn rendered_tray_icon_has_transparency_and_status_badges() {
+        let waiting = render_tray_icon(TrayStatus::Waiting);
+        assert_eq!(waiting.len(), TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4);
+        assert_eq!(&waiting[..4], &[0, 0, 0, 0], "corners stay transparent");
+        assert!(waiting.chunks_exact(4).any(|pixel| pixel[3] == 0xFF));
+        assert!(!contains_opaque_rgb(&waiting, [0xE0, 0x78, 0x00]));
+        assert!(!contains_opaque_rgb(&waiting, [0xD3, 0x1A, 0x38]));
+
+        let paused = render_tray_icon(TrayStatus::Paused);
+        assert_ne!(waiting, paused);
+
+        let attention = render_tray_icon(TrayStatus::NeedsAttention);
+        assert!(contains_opaque_rgb(&attention, [0xE0, 0x78, 0x00]));
+        assert!(!contains_opaque_rgb(&attention, [0xD3, 0x1A, 0x38]));
+        assert_ne!(waiting, attention);
+
+        let error = render_tray_icon(TrayStatus::Error);
+        assert!(contains_opaque_rgb(&error, [0xD3, 0x1A, 0x38]));
+        assert!(!contains_opaque_rgb(&error, [0xE0, 0x78, 0x00]));
+        assert_ne!(attention, error);
+        assert_ne!(waiting, error);
     }
 }

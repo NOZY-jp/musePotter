@@ -51,13 +51,17 @@
   the app enables it only with `--dev-auto-send` for verification, matching
   #15's requirement not to enable general-use auto-send before #16 is
   verified. Without it the flow stops before opening or pasting.
-- **The Windows target probe fails closed.** It verifies that the foreground
-  window belongs to Muse, but without a verified accessibility probe it cannot
-  distinguish an empty input/attachment area from an existing draft. It
-  therefore returns `Unknown` and the flow stops before pasting, with plain
-  guidance, per #2/#14/#16 ("if it cannot be determined, do not send").
-  The full attach/verify/send path is exercised by deterministic mock-probe
-  tests on all targets.
+- **The Windows target probe verifies through UI Automation and fails
+  closed.** It checks that the foreground window still belongs to Muse, reads
+  the Quick Access accessibility tree, and accepts only one focused, enabled,
+  empty Edit input with no existing attachment. After `Ctrl+V` it accepts only
+  when our exact WAV file name is visibly attached and no other attachment
+  indicator is present; immediately before Enter the same check is repeated.
+  Missing/ambiguous focus, unreadable values, too many elements, an existing
+  draft, or an unreadable accessibility tree all return `Unknown`/not-ready
+  and stop before input is sent. The pure evaluation logic has unit tests on
+  every CI target, and the full attach/verify/send path is exercised by
+  deterministic mock-probe tests on all targets.
 - **Zero input to other applications.** Paste and Enter are sent only while
   the captured target is still the verified Muse target. On focus move, only
   the Muse shortcut was used earlier; no paste/Enter is sent. Closing the
@@ -104,7 +108,9 @@ development packages.
 ## Remaining real-device checks
 
 - Real microphone/VAD tuning with live speech and room noise.
-- Real Muse Quick Access foreground/field/attachment verification
-  (accessibility probe), clipboard round-trip, and post-send deletion timing
-  on Windows.
+- Real Muse Quick Access field/attachment verification with the UI Automation
+  probe, clipboard round-trip, and post-send deletion timing on Windows.
 - Enabling general-use automatic sending after #16 verification.
+
+See [`windows-real-machine-verification.md`](windows-real-machine-verification.md)
+for the complete beginner-friendly Windows procedure (#19/#20).
