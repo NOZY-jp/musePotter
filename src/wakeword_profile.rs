@@ -107,7 +107,9 @@ pub fn assess_recording(samples: &[f32], sample_rate: u32) -> RecordingQuality {
         RecordingVerdict::TooShort
     } else if clipping_ratio > 0.05 || (peak >= 0.995 && clipping_ratio > 0.02) {
         RecordingVerdict::TooLoud
-    } else if noise_floor > 0.004 && signal_level < noise_floor * 1.8 {
+    } else if noise_floor > 0.004 && signal_level < noise_floor * 1.5 {
+        // Steady background noise has nearly flat frame levels, while
+        // continuous speech without pauses still modulates enough to pass.
         RecordingVerdict::TooNoisy
     } else if peak < 0.010 || rms < 0.0025 || active_ratio < 0.08 {
         RecordingVerdict::TooQuiet
@@ -428,6 +430,22 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.0015
         }));
+        let quality = assess_recording(&samples, RATE);
+        assert_eq!(quality.verdict, RecordingVerdict::Good, "{quality:?}");
+    }
+
+    #[test]
+    fn accepts_continuous_speech_without_silent_gaps() {
+        // A low-modulation, continuous speech-like signal has its 20th/95th
+        // percentile frames fairly close together, but it still modulates
+        // more than steady background noise.
+        let samples: Vec<f32> = (0..RATE as usize)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let envelope = 0.78 + 0.22 * (t * 3.7 * std::f32::consts::TAU).sin();
+                (t * 180.0 * std::f32::consts::TAU).sin() * 0.022 * envelope
+            })
+            .collect();
         let quality = assess_recording(&samples, RATE);
         assert_eq!(quality.verdict, RecordingVerdict::Good, "{quality:?}");
     }
