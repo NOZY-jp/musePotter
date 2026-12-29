@@ -12,7 +12,7 @@ use crate::settings::Sensitivity;
 use crate::tray::TrayStatus;
 use crate::wakeword_profile::RecordingVerdict;
 
-pub const APP_TITLE: &str = "Muse Potter";
+pub const APP_TITLE: &str = "musePotter";
 
 pub fn session_state_text(state: SessionState) -> &'static str {
     match state {
@@ -138,7 +138,7 @@ pub fn cli_unknown_option_text(option: &str) -> String {
 }
 
 pub fn help_text() -> &'static str {
-    "Muse Potter\n\n\
+    "musePotter\n\n\
 使い方: muse-potter [オプション]\n\n\
 オプション:\n\
   --wakeword <ファイル>       呼びかけの設定ファイルを読み込んで画面を開きます\n\
@@ -354,6 +354,10 @@ pub fn recording_quality_text(verdict: RecordingVerdict) -> &'static str {
             "周りの音が入っています。静かな場所でもう一度話してください。"
         }
     }
+}
+
+pub fn no_microphone_signal_text() -> &'static str {
+    "マイクから音が入っていません。別のマイクを選んで、もう一度話してください。"
 }
 
 pub fn recording_failed_text() -> &'static str {
@@ -683,6 +687,7 @@ mod tests {
             recording_progress_text(3),
             recording_progress_text(8),
             recording_failed_text().to_string(),
+            no_microphone_signal_text().to_string(),
             custom_save_failed_text().to_string(),
             custom_build_failed_text().to_string(),
             custom_delete_failed_text().to_string(),

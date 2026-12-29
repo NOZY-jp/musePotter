@@ -19,7 +19,7 @@ use crate::wakeword::WakeWordDetector;
 use super::pipeline::{PipelineEvent, WakeAudioPipeline};
 use super::queue::{BoundedSampleQueue, PopResult};
 use super::vad::VadConfig;
-use super::{downmix_to_mono, AudioFormat};
+use super::{downmix_to_mono, smooth_meter_level, AudioFormat};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioFault {
@@ -508,7 +508,7 @@ where
                 }
                 drop(buffer);
                 let previous = f32::from_bits(level.load(Ordering::Relaxed));
-                let smoothed = (previous * 0.65 + peak.clamp(0.0, 1.0) * 0.35).clamp(0.0, 1.0);
+                let smoothed = smooth_meter_level(previous, peak);
                 level.store(smoothed.to_bits(), Ordering::Relaxed);
             },
             err_fn,

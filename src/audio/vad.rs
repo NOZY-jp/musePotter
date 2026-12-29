@@ -26,7 +26,7 @@ impl Default for VadConfig {
             start_timeout_ms: 6_000,
             silence_timeout_ms: 1_500,
             max_utterance_ms: 60_000,
-            speech_rms_threshold: 0.02,
+            speech_rms_threshold: 0.012,
             onset_frames: 2,
         }
     }
@@ -311,6 +311,29 @@ mod tests {
         let events = run(&mut detector, &samples);
         assert!(!events.contains(&VadEvent::SpeechStarted));
         assert_eq!(events, vec![VadEvent::NoSpeech]);
+    }
+
+    #[test]
+    fn default_threshold_detects_quiet_speech_but_not_room_noise() {
+        let mut detector = VoiceActivityDetector::new(16_000, VadConfig::default());
+        let mut samples: Vec<f32> = vec![0.0; 4_800];
+        let quiet_speech: Vec<f32> = (0..6_400)
+            .map(|i| (i as f32 / 16_000.0 * 220.0 * TAU).sin() * 0.018)
+            .collect();
+        samples.extend(quiet_speech);
+        samples.extend(vec![0.0; 4_800]);
+        let events = run(&mut detector, &samples);
+        assert!(events.contains(&VadEvent::SpeechStarted));
+
+        let mut noise_detector = VoiceActivityDetector::new(16_000, VadConfig::default());
+        let room_noise: Vec<f32> = (0..16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (t * 60.0 * TAU).sin() * 0.006
+            })
+            .collect();
+        let events = run(&mut noise_detector, &room_noise);
+        assert!(!events.contains(&VadEvent::SpeechStarted));
     }
 
     #[test]
