@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::audio::meter_level;
 use crate::settings::write_atomic;
 use crate::wakeword::{WakeWordAsset, WakeWordError};
 
@@ -80,7 +81,7 @@ pub fn assess_recording(samples: &[f32], sample_rate: u32) -> RecordingQuality {
             (sum / frame.len() as f32).sqrt()
         })
         .collect();
-    let active_threshold = (rms * 0.35).max(0.015);
+    let active_threshold = (rms * 0.25).max(0.0015);
     let active_ratio = if frame_levels.is_empty() {
         0.0
     } else {
@@ -99,13 +100,18 @@ pub fn assess_recording(samples: &[f32], sample_rate: u32) -> RecordingQuality {
         (low, high)
     };
 
+    // Thresholds are calibrated for normal windows microphone levels: quiet
+    // speech around -40 dBFS peak is accepted, while near-silence and steady
+    // room noise are still rejected.
     let verdict = if samples.is_empty() || duration_ms < MIN_CLIP_MS {
         RecordingVerdict::TooShort
     } else if clipping_ratio > 0.05 || (peak >= 0.995 && clipping_ratio > 0.02) {
         RecordingVerdict::TooLoud
-    } else if noise_floor > 0.045 && signal_level < noise_floor * 2.2 {
+    } else if noise_floor > 0.004 && signal_level < noise_floor * 1.5 {
+        // Steady background noise has nearly flat frame levels, while
+        // continuous speech without pauses still modulates enough to pass.
         RecordingVerdict::TooNoisy
-    } else if peak < 0.035 || rms < 0.010 || active_ratio < 0.08 {
+    } else if peak < 0.010 || rms < 0.0025 || active_ratio < 0.08 {
         RecordingVerdict::TooQuiet
     } else {
         RecordingVerdict::Good
@@ -115,7 +121,7 @@ pub fn assess_recording(samples: &[f32], sample_rate: u32) -> RecordingQuality {
         verdict,
         rms,
         peak,
-        level: (rms / 0.20).clamp(0.0, 1.0),
+        level: meter_level(peak),
         active_ratio,
         clipping_ratio,
     }
@@ -375,6 +381,73 @@ mod tests {
         }
         samples.extend(vec![0.0f32; pad]);
         samples
+    }
+
+    #[test]
+    fn accepts_typical_quiet_and_normal_windows_microphone_levels() {
+        for amplitude in [0.012, 0.018, 0.03, 0.06, 0.12] {
+            let take = tone_burst(amplitude, 0.35, 0.25);
+            let quality = assess_recording(&take, RATE);
+            assert_eq!(
+                quality.verdict,
+                RecordingVerdict::Good,
+                "amplitude {amplitude} should be accepted: {quality:?}"
+            );
+            assert!(
+                quality.level > 0.15,
+                "amplitude {amplitude} should move the meter clearly: {quality:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_silence_and_very_low_microphone_input() {
+        let zeros = vec![0.0f32; RATE as usize];
+        let silence = assess_recording(&zeros, RATE);
+        assert_eq!(silence.verdict, RecordingVerdict::TooQuiet);
+        assert_eq!(silence.peak, 0.0);
+        assert_eq!(silence.level, 0.0);
+
+        let very_quiet = tone_burst(0.004, 0.35, 0.25);
+        assert_eq!(
+            assess_recording(&very_quiet, RATE).verdict,
+            RecordingVerdict::TooQuiet
+        );
+    }
+
+    #[test]
+    fn accepts_quiet_speech_over_low_room_noise() {
+        let mut state = 55_555u32;
+        let mut samples: Vec<f32> = (0..RATE / 4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.0015
+            })
+            .collect();
+        let speech = tone_burst(0.022, 0.4, 0.0);
+        samples.extend(speech);
+        samples.extend((0..RATE / 4).map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.0015
+        }));
+        let quality = assess_recording(&samples, RATE);
+        assert_eq!(quality.verdict, RecordingVerdict::Good, "{quality:?}");
+    }
+
+    #[test]
+    fn accepts_continuous_speech_without_silent_gaps() {
+        // A low-modulation, continuous speech-like signal has its 20th/95th
+        // percentile frames fairly close together, but it still modulates
+        // more than steady background noise.
+        let samples: Vec<f32> = (0..RATE as usize)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let envelope = 0.78 + 0.22 * (t * 3.7 * std::f32::consts::TAU).sin();
+                (t * 180.0 * std::f32::consts::TAU).sin() * 0.022 * envelope
+            })
+            .collect();
+        let quality = assess_recording(&samples, RATE);
+        assert_eq!(quality.verdict, RecordingVerdict::Good, "{quality:?}");
     }
 
     #[test]

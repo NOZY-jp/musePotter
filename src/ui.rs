@@ -460,11 +460,9 @@ pub fn live_waveform(ui: &mut Ui, palette: &Palette, level: f32, active: bool) -
         for index in 0..count {
             let base = if active {
                 let phase = index as f32 * 0.8 + time * 5.0;
-                let mut amplitude = (0.25 + 0.75 * (level.clamp(0.0, 1.0).sqrt()))
-                    * 0.5
-                    * (0.55 + 0.45 * (phase.sin() * 0.5 + 0.5));
-                amplitude = amplitude.max(0.08);
-                18.0 * amplitude
+                let wobble = 0.7 + 0.3 * (phase.sin() * 0.5 + 0.5);
+                let level = level.clamp(0.0, 1.0).sqrt();
+                (4.0 + 14.0 * level * wobble).max(3.0)
             } else {
                 4.0
             };

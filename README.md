@@ -133,3 +133,11 @@ recording feedback, settings, and tray copy.
 ## License
 
 Apache-2.0. See `LICENSE`.
+
+## Font
+
+The UI bundles **Noto Sans JP Regular** (`assets/fonts/NotoSansJP-Regular.otf`,
+from the Noto CJK project, Copyright © 2014-2021 Adobe
+(http://www.adobe.com/)) so Japanese and Latin text render with the same
+clean Regular weight on Windows, macOS, and Linux. It is licensed under the
+SIL Open Font License 1.1; see `assets/fonts/NotoSansJP-LICENSE.txt`.

@@ -20,7 +20,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Version => {
-            println!("Muse Potter {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", text::APP_TITLE, env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Command::RunGui {

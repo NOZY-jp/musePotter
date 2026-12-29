@@ -83,6 +83,7 @@ enum SetupAction {
     BackToListening,
     StartUsing,
     Abandon,
+    SelectMicrophone(MicrophoneChoice),
 }
 
 enum MainAction {
@@ -808,6 +809,7 @@ impl MusePotterApp {
                 self.audio_fault = None;
                 self.reset_clip();
                 self.setup_error = None;
+                self.input_devices = input_device_names();
                 if let Some(setup) = &mut self.setup {
                     setup.start_recording();
                 }
@@ -839,6 +841,7 @@ impl MusePotterApp {
                 self.audio_fault = None;
                 self.reset_clip();
                 self.setup_error = None;
+                self.input_devices = input_device_names();
                 if let Some(setup) = &mut self.setup {
                     setup.back_to_recording();
                 }
@@ -860,6 +863,25 @@ impl MusePotterApp {
             }
             SetupAction::StartUsing => self.commit_setup(),
             SetupAction::Abandon => self.abandon_setup(),
+            SetupAction::SelectMicrophone(choice) => {
+                if self.setup_clip_active || choice == self.settings.microphone {
+                    return;
+                }
+                let result = self
+                    .settings_store
+                    .try_update(&mut self.settings, |settings| {
+                        settings.microphone = choice;
+                    });
+                if result.is_ok() {
+                    self.setup_error = None;
+                    self.reset_clip();
+                    if let Some(setup) = &mut self.setup {
+                        setup.start_recording();
+                    }
+                } else {
+                    self.setup_error = Some(text::settings_save_failed_text().to_string());
+                }
+            }
         }
     }
 
@@ -1028,6 +1050,8 @@ impl MusePotterApp {
         let last_quality = setup.last_quality;
         let detected = setup.trial_detected();
         let has_trial_bytes = setup.trial_bytes.is_some();
+        let current_microphone = self.settings.microphone.clone();
+        let input_devices = self.input_devices.clone();
         let setup_error = self.setup_error.clone();
         let clip_active = self.setup_clip_active;
         let level = f32::from_bits(self.setup_level.load(Ordering::Relaxed));
@@ -1087,6 +1111,57 @@ impl MusePotterApp {
                                     )
                                     .wrap(),
                                 );
+                                ui.add_space(8.0);
+                                ui.add_enabled_ui(!clip_active, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(text::settings_microphone_label())
+                                                .color(palette.muted),
+                                        );
+                                        egui::ComboBox::from_id_salt("setup-mic")
+                                            .selected_text(microphone_choice_label(
+                                                &current_microphone,
+                                            ))
+                                            .width(260.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        matches!(
+                                                            current_microphone,
+                                                            MicrophoneChoice::SystemDefault
+                                                        ),
+                                                        text::microphone_default_choice(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = Some(
+                                                        SetupAction::SelectMicrophone(
+                                                            MicrophoneChoice::SystemDefault,
+                                                        ),
+                                                    );
+                                                }
+                                                for name in &input_devices {
+                                                    let selected = matches!(
+                                                        &current_microphone,
+                                                        MicrophoneChoice::Named(current)
+                                                            if current == name
+                                                    );
+                                                    if ui
+                                                        .selectable_label(selected, name)
+                                                        .clicked()
+                                                    {
+                                                        action = Some(
+                                                            SetupAction::SelectMicrophone(
+                                                                MicrophoneChoice::Named(
+                                                                    name.clone(),
+                                                                ),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
                                 ui.add_space(12.0);
                                 if clip_active {
                                     ui::live_waveform(ui, &palette, level, true);
@@ -1105,11 +1180,16 @@ impl MusePotterApp {
                                         } else {
                                             palette.danger
                                         };
+                                        let quality_text = if quality.peak < 0.001
+                                            && quality.verdict
+                                                == crate::wakeword_profile::RecordingVerdict::TooQuiet
+                                        {
+                                            text::no_microphone_signal_text()
+                                        } else {
+                                            text::recording_quality_text(quality.verdict)
+                                        };
                                         ui.label(
-                                            RichText::new(text::recording_quality_text(
-                                                quality.verdict,
-                                            ))
-                                            .color(color),
+                                            RichText::new(quality_text).color(color),
                                         );
                                     }
                                 }
@@ -1581,12 +1661,7 @@ impl MusePotterApp {
                         ui.add_space(24.0);
                         // 聞き取り
                         section_header(ui, &palette, text::settings_listen_section_text());
-                        let current_mic = match &settings_snapshot.microphone {
-                            MicrophoneChoice::SystemDefault => {
-                                text::microphone_default_choice().to_string()
-                            }
-                            MicrophoneChoice::Named(name) => name.clone(),
-                        };
+                        let current_mic = microphone_choice_label(&settings_snapshot.microphone);
                         settings_row(
                             ui,
                             &palette,
@@ -1931,6 +2006,13 @@ fn section_header(ui: &mut egui::Ui, palette: &ui::Palette, title: &str) {
     ui.add_space(8.0);
 }
 
+fn microphone_choice_label(choice: &MicrophoneChoice) -> String {
+    match choice {
+        MicrophoneChoice::SystemDefault => text::microphone_default_choice().to_string(),
+        MicrophoneChoice::Named(name) => name.clone(),
+    }
+}
+
 fn settings_row(
     ui: &mut egui::Ui,
     palette: &ui::Palette,
@@ -1983,10 +2065,16 @@ fn settings_row(
 }
 
 pub fn run(options: AppOptions) -> eframe::Result {
+    let icon = egui::IconData {
+        rgba: crate::tray::render_tray_icon(TrayStatus::Waiting),
+        width: crate::tray::TRAY_ICON_SIZE as u32,
+        height: crate::tray::TRAY_ICON_SIZE as u32,
+    };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([520.0, 660.0])
             .with_min_inner_size([420.0, 560.0])
+            .with_icon(icon)
             .with_title(text::APP_TITLE),
         ..Default::default()
     };
